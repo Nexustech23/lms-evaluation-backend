@@ -127,7 +127,7 @@ def document(title: str, institute: str, scope: str, generated_at: str, generate
         freshness = (f'<div class="meta">Data as of {e(_when(stamp.get("data_as_of")))} UTC | Report created '
                      f'{e(_when(stamp.get("report_created")))} UTC | Ref {e(stamp.get("run_ref"))} | '
                      f'Rules {e(stamp.get("rules_version"))}</div>')
-        freshness += '<div class="meta">Working copy. Not an issued evidence pack: the numbers can change if marks or results change.</div>'
+        freshness += f'<div class="meta">{e(stamp.get("status"))}</div>'
         if stamp.get("note"):
             freshness += f'<div class="meta">{e(stamp["note"])}</div>'
     return (f'<!doctype html><html><head><meta charset="utf-8"><title>{e(title)}</title><style>{CSS}</style></head><body>'

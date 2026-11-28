@@ -19,6 +19,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
 SMALL_GROUP = 10                         # under this many students: hidden
 LOW_NUMBER = 40                          # under this many (and 10 or more): shown with a "low number" flag
+WORKING_COPY = "Working copy. Not an issued evidence pack: the numbers can change if marks or results change."
 RULES_VERSION = "reports-rules-2026-11"  # changes whenever a definition used by the reports changes
 
 
@@ -61,4 +62,5 @@ def stamp(report: str, scope_text: str, as_of: Optional[str], institute_name: Op
         "report": report, "institute": institute_name or None, "scope": scope_text,
         "data_as_of": as_of, "report_created": datetime.now(timezone.utc).isoformat(),
         "run_ref": "R-" + uuid.uuid4().hex[:8].upper(), "rules_version": RULES_VERSION, "note": note,
+        "status": WORKING_COPY, "issued": False,
     }
