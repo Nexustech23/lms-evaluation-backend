@@ -145,7 +145,7 @@ def test_an_unknown_batch_and_bad_ids_are_refused():
 def test_the_rules_in_force_are_returned_so_the_screen_never_hard_codes_them():
     rules = overview(database())["rules"]
     assert rules == {"fail_grades": ["F", "U"], "pass_target_percent": 60.0, "at_risk_failed_papers": 2,
-                     "at_risk_min_cgpa": 5.0, "small_group": 1}
+                     "at_risk_min_cgpa": 5.0, "small_group": 1, "pass_target_source": "default"}
 
 
 def test_the_filters_list_programmes_batches_and_semesters():

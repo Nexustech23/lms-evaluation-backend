@@ -264,3 +264,33 @@ def attainment_html(report: Dict[str, Any], institute: str, generated_by: str) -
         "PO % = the CO-PO weights of the attained COs / all the CO-PO weights for that PO x 100. The level is the PO % on a scale of 0 to 3 (our own scale; NBA does not define one). A programme's or batch's PO % adds the attained weights of all its courses and divides by the total of their weights, so a course with more weight counts for more.",
         "Absent and malpractice students are left out. A course with no answer sheets, a pending review, or no programme level bands is listed with its reason and left out of the roll-ups, never counted as zero.",
         "The app stores no PO target, so PO values are shown without one."], report.get("stamp"))
+
+
+# ---- Committee scorecard (one A4 page) -----------------------------------------------------------------------------------------
+
+def scorecard_html(report: Dict[str, Any], institute: str, generated_by: str) -> str:
+    """One page: a headline, what changed, the six measures with target, status in words and a symbol, and the data gaps."""
+    rows = []
+    for m in report["kpis"]:
+        value = "-" if m["value"] is None else f"{m['value']:g}%"
+        target = "Target not set" if not m["target"] else f"{'at most ' if m['direction'] == 'at_most' else 'at least '}{m['target']['value']:g}%"
+        change = m.get("change") or {}
+        if change.get("kind") in ("clear_rise", "clear_fall", "no_clear_change"):
+            label = {"clear_rise": "Clear rise", "clear_fall": "Clear fall", "no_clear_change": "No clear change"}[change["kind"]]
+            change_text = f"{label}: {change['delta_points']:+g} points (now {m['counted']:g} of {m['of']:g}; before {change['previous_passed']} of {change['previous_n']})"
+        else:
+            change_text = None
+        rows.append([m["label"], value, m["basis"], target, f"{m['symbol']} {m['status_word']}", change_text])
+    body = f"<p><b>{e(report['headline'])}</b></p>"
+    if report["changes"]:
+        body += "<h2>What changed</h2><ul>" + "".join(f"<li>{e(c)}</li>" for c in report["changes"]) + "</ul>"
+    body += "<h2>The measures</h2>" + table(["Measure", "Value", "Based on", "Target", "Status", "Change"], rows)
+    if report["gaps"]:
+        body += ("<h2>Data gaps</h2><ul>" + "".join(f"<li>{e(g['count'])} {e(g['text'])}</li>" for g in report["gaps"]) + "</ul>")
+    notes = [f"{k['label']}: {k['definition']}" for k in report["kpis"]]
+    notes += [report["rules"]["ordering"],
+              f"Groups under {report['rules']['small_group']} students are hidden. A target is shown only if the institute has set it; "
+              "none is filled in for you. A change is called clear only when the 95% range of the difference excludes zero.",
+              "Status symbols: (+) on target, (-) below target, (~) provisional, (?) not enough data, (.) target not set."]
+    return document("Committee Scorecard", institute, report["stamp"]["scope"], _stamp(report), generated_by, body, notes,
+                    report.get("stamp"))

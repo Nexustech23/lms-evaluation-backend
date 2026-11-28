@@ -131,15 +131,19 @@ def _roll_up(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         for po, value in r["po"].items():
             per_po.setdefault(po, []).append(value)
     po_out: Dict[str, Dict[str, Any]] = {}
+    weight_attained_all = weight_total_all = 0.0
     for po, vals in per_po.items():
         weight_total = sum(v.get("total_weight", 0) for v in vals)
         weight_attained = sum(v.get("attained_weight", 0) for v in vals)
         percent = round(weight_attained / weight_total * 100, 1) if weight_total else None
         if percent is None:
             continue
+        weight_attained_all += weight_attained
+        weight_total_all += weight_total
         po_out[po] = {"percent": percent, "level": round(percent / 100 * PO_LEVEL_SCALE, 2), "subjects": len(vals),
                       "mean_of_courses_percent": round(sum(v["percent"] for v in vals) / len(vals), 1)}
-    return {"subjects": len(rows), "co_attained": attained, "co_total": total, "po": po_out}
+    return {"subjects": len(rows), "co_attained": attained, "co_total": total, "po": po_out,
+            "po_weight_attained": round(weight_attained_all, 4), "po_weight_total": round(weight_total_all, 4)}
 
 
 async def build_attainment(db, institute_id: ObjectId, programme: Optional[str] = None, batch: Optional[str] = None,
