@@ -116,6 +116,16 @@ async def build_result_analysis(db, institute_id: ObjectId, programme: Optional[
     total_grades = sum(overall.values())
     order = sorted(overall, key=_grade_key)
     as_of = data_as_of(records)
+    findings = {"subject_pass": None, "cgpa": None}
+    if not hidden and ranked:
+        below = sum(1 for s in ranked if s["pass_pct"] < PASS_TARGET_PERCENT)
+        findings["subject_pass"] = (f"{ranked[0]['name']} has the lowest pass % ({ranked[0]['pass_pct']:g}%, {ranked[0]['appeared']} "
+                                    f"students); {below} of {len(ranked)} subjects are below the {PASS_TARGET_PERCENT:g}% mark.")
+    bands = _cgpa_distribution(graded) if not hidden else []
+    if bands and sum(b["count"] for b in bands):
+        top_band = max(bands, key=lambda b: b["count"])
+        findings["cgpa"] = (f"Most students ({_percent(top_band['count'], sum(b['count'] for b in bands)):g}%) have a CGPA "
+                            f"between {top_band['from']} and {top_band['to']}.")
     previous_shown = before["n"] >= SMALL_GROUP and not hidden
     if hidden:                                               # nothing from a scope of fewer than 10 students is sent
         order, overall, total_grades, cgpas = [], {}, 0, []
@@ -129,6 +139,7 @@ async def build_result_analysis(db, institute_id: ObjectId, programme: Optional[
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "as_of": as_of,
         "stamp": stamp("Result Analysis", scope_text(ctx), as_of, institute_name_of(ctx["institute"])),
+        "findings": findings,
         "summary": {
             "appeared": None if hidden else current["n"], "passed": None if hidden else current["passed"],
             "failed": None if hidden else current["n"] - current["passed"],

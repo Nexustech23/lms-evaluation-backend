@@ -198,6 +198,28 @@ def scope_summary(ctx: Dict[str, Any]) -> Dict[str, Any]:
             "semester": ctx["semester"], "semester_defaulted": ctx["semester_defaulted"]}
 
 
+def _overview_findings(points: List[Dict[str, Any]], grades: List[Dict[str, Any]], total: int, hidden: bool) -> Dict[str, Any]:
+    """One plain sentence for each hub chart, from fixed templates (no AI). Nothing is said about a group under 10 students."""
+    trend = None
+    if points:
+        last = points[-1]
+        if len(points) == 1:
+            trend = f"Pass % is {last['pass_pct']:g}% in semester {last['semester']}."
+        else:
+            before = points[-2]
+            move = "up" if last["pass_pct"] > before["pass_pct"] else "down" if last["pass_pct"] < before["pass_pct"] else "level"
+            trend = (f"Pass % was {last['pass_pct']:g}% in semester {last['semester']}"
+                     + ("" if move == "level" else f", {move} from {before['pass_pct']:g}% in semester {before['semester']}")
+                     + ("." if move != "level" else f", the same as semester {before['semester']}."))
+    grade = None
+    if grades and total and not hidden:
+        top = max(grades, key=lambda g: g["count"])
+        failing = sum(g["count"] for g in grades if g["grade"] in FAIL_GRADES)
+        grade = (f"The most common grade is {top['grade']} ({_percent(top['count'], total):g}% of {total} grades); "
+                 f"{_percent(failing, total):g}% are failing grades ({'/'.join(sorted(FAIL_GRADES))}).")
+    return {"pass_trend": trend, "grades": grade}
+
+
 def scope_text(ctx: Dict[str, Any]) -> str:
     """The scope in plain words, for the stamp."""
     programme = next((p.get("programme_name") for p in ctx["programmes"] if p["_id"] == ctx["programme_id"]), None)
@@ -326,6 +348,7 @@ async def build_overview(db, institute_id: ObjectId, programme: Optional[str] = 
 
     dates = [d for d in (r.get("updated_at") or r.get("created_at") for r in records) if isinstance(d, datetime)]
     as_of = data_as_of(records, ctx["answers"], subjects, exams)
+    findings = _overview_findings(pass_trend, grade_distribution, total_grades, pass_hidden)
     return {
         "scope": scope_summary(ctx),
         "as_of": _iso(max(dates)) if dates else None,
@@ -336,7 +359,7 @@ async def build_overview(db, institute_id: ObjectId, programme: Optional[str] = 
         "rules": {"fail_grades": sorted(FAIL_GRADES), "pass_target_percent": PASS_TARGET_PERCENT,
                   "at_risk_failed_papers": AT_RISK_MIN_FAILED_PAPERS, "at_risk_min_cgpa": AT_RISK_MIN_CGPA,
                   "small_group": SMALL_GROUP, "pass_target_source": "default"},
-        "tiles": tiles,
+        "tiles": tiles, "findings": findings,
         "pass_trend": {"batch": (batch_by_id.get(trend_batch) or {}).get("batch_name") if trend_batch else None,
                        "points": pass_trend, "hidden_semesters": hidden_semesters},
         "grade_distribution": {"semester": semester, "items": grade_distribution, "total": total_grades},
