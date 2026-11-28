@@ -67,3 +67,11 @@ def test_the_board_counts_match_the_hand_worked_stages_and_the_longest_wait():
 def test_the_backlog_list_has_the_hand_worked_number_of_students():
     out = run(rbk.build_backlog(world(), INSTITUTE, batch=str(BATCH), limit=100))
     assert out["summary"]["backlog_students"] == KEY["backlog"]["students"]
+
+
+def test_the_scorecard_does_not_compare_a_semester_with_a_previous_one_that_mixes_batches():
+    """Semester 2 is CSE only, but semester 1 is CSE plus MBA: comparing them would blame the batch mix on the department."""
+    report = run(sc.build_scorecard(world(), INSTITUTE, semester=2))
+    pass_kpi = next(k for k in report["kpis"] if k["key"] == "pass_percent")
+    assert pass_kpi["change"]["kind"] == "mixed_cohorts" and report["changes"] == []
+    assert "mixes different batches" in pass_kpi["sentence"] and "clear change" not in pass_kpi["sentence"]
