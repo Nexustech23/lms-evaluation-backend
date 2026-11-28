@@ -98,6 +98,14 @@ _INDEXES: dict[str, list[list[tuple[str, int]]]] = {
     "reportAccessLog": [
         [("institute_id", 1), ("at", -1)],
     ],
+    "reportRuns": [
+        [("institute_id", 1), ("issued_at", -1)],
+        [("pack_code", 1)],
+    ],
+    "reportAudit": [
+        [("institute_id", 1), ("at", -1)],
+        [("run_id", 1), ("at", -1)],
+    ],
     "importedMarks": [
         [("institute_id", 1), ("batch_id", 1), ("semester", 1)],
     ],
