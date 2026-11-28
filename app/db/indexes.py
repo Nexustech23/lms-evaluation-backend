@@ -105,6 +105,12 @@ _INDEXES: dict[str, list[list[tuple[str, int]]]] = {
     "reportTargets": [
         [("institute_id", 1), ("kpi", 1), ("set_at", -1)],
     ],
+    "reportDigestSettings": [
+        [("institute_id", 1)],
+    ],
+    "reportDigestRuns": [
+        [("institute_id", 1), ("started_at", -1)],
+    ],
     "reportAudit": [
         [("institute_id", 1), ("at", -1)],
         [("run_id", 1), ("at", -1)],

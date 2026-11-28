@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     ENV: str = "development"
     CORS_ORIGINS: str = "http://localhost:3000"
 
+    # Public address of the web app, used only for the link in the Reports digest email (e.g. https://app.example.com).
+    # Empty = the digest says "Open Reports in the app" without a link.
+    REPORTS_APP_URL: str = ""
+
     # Login domain for auto-generated institute-student accounts. Not a real
     # deliverable mailbox — it's only ever used as the student's login id.
     STUDENT_EMAIL_DOMAIN: str = "students.local"
