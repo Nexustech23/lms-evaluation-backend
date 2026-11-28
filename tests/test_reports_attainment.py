@@ -13,6 +13,7 @@ from openpyxl import load_workbook
 from app.api.routers import reports_overview as router
 from app.services import reports_attainment as ra
 from tests.test_reports_overview import ADMIN_USER, BATCH, INSTITUTE, OTHER_INSTITUTE, PROGRAMME, database
+from tests.reports_fixtures import small_thresholds # noqa: F401  (autouse: tiny test worlds stay visible)
 
 TARGETS = [
     {"level": 3, "min_percentage": 70, "max_percentage": 100, "comparision_percentage": 60},
@@ -84,8 +85,9 @@ def test_co_scores_follow_the_levels_the_weights_and_the_target():
 def test_po_percent_and_level_come_from_the_weights_of_the_attained_cos():
     db, _ = standard()
     po = attainment(db)["subjects"][0]["po"]
-    assert po["PO1"] == {"percent": 40.0, "level": 1.2}               # CO2 (weight 2) attained of 3 + 2
-    assert po["PO2"] == {"percent": 0.0, "level": 0.0}                # only CO1 (weight 1), not attained
+    assert (po["PO1"]["percent"], po["PO1"]["level"]) == (40.0, 1.2)  # CO2 (weight 2) attained of 3 + 2
+    assert (po["PO1"]["attained_weight"], po["PO1"]["total_weight"]) == (2.0, 5.0)
+    assert (po["PO2"]["percent"], po["PO2"]["level"]) == (0.0, 0.0)   # only CO1 (weight 1), not attained
 
 
 def test_the_exam_weight_scales_each_exams_share_of_the_final_score():
@@ -157,7 +159,7 @@ def test_programmes_and_batches_average_the_po_percent_of_the_courses_that_addre
     programme = out["programmes"][0]
     assert programme["name"] == "B.Tech CSE" and programme["subjects"] == 2
     # Maths PO1 = 40 %, Physics PO1 = 100 % (both COs attained) -> mean 70 %; PO2 only Maths -> 0 %
-    assert programme["po"]["PO1"] == {"percent": 70.0, "level": 2.1, "subjects": 2}
+    assert {k: programme["po"]["PO1"][k] for k in ("percent", "level", "subjects")} == {"percent": 70.0, "level": 2.1, "subjects": 2}
     assert programme["po"]["PO2"]["percent"] == 0.0 and programme["po"]["PO2"]["subjects"] == 1
     assert (programme["co_attained"], programme["co_total"]) == (3, 4)
     assert out["batches"][0]["name"] == "CSE 2023" and out["batches"][0]["po"]["PO1"]["percent"] == 70.0

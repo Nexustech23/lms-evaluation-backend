@@ -16,6 +16,22 @@ from app.services.reports_result_analysis import scope_words
 FOOTER = ('<div style="font-size:8px;width:100%;text-align:center;color:#555;">'
           'Page <span class="pageNumber"></span> of <span class="totalPages"></span></div>')
 
+def _when(value: Optional[str]) -> Optional[str]:
+    """An ISO time as 'YYYY-MM-DD HH:MM' (UTC), or None."""
+    return value[:16].replace("T", " ") if isinstance(value, str) and value else None
+
+
+def footer_for(report: Dict[str, Any]) -> str:
+    """The page footer: what the report is, how fresh its data is, and its reference, then the page numbers."""
+    st = report.get("stamp") or {}
+    if not st:
+        return FOOTER
+    left = (f"{html.escape(str(st.get('report') or ''))} | Data as of {e(_when(st.get('data_as_of')))} UTC | "
+            f"Ref {e(st.get('run_ref'))} | ")
+    return ('<div style="font-size:8px;width:100%;text-align:center;color:#555;">' + left +
+            'Page <span class="pageNumber"></span> of <span class="totalPages"></span></div>')
+
+
 CSS = """
 @page { size: A4; }
 body { font-family: "Segoe UI", "Noto Sans", "Noto Sans Devanagari", "Noto Sans Bengali", Arial, sans-serif;
@@ -50,8 +66,8 @@ def _num(value: Any, suffix: str = "") -> Optional[str]:
     return None if value is None else f"{value:g}{suffix}" if isinstance(value, (int, float)) else str(value)
 
 
-def _pct_note(value: Any, small: bool) -> Optional[str]:
-    return None if value is None else f"{value:g}%" + (" (small group)" if small else "")
+def _pct_note(value: Any, low: bool) -> Optional[str]:
+    return None if value is None else f"{value:g}%" + (" (low number)" if low else "")
 
 
 def table(columns: Sequence[str], rows: Iterable[Sequence[Any]], numeric: Sequence[int] = ()) -> str:
@@ -103,11 +119,20 @@ def columns_chart(items: Sequence[Tuple[str, float, bool]], width: int = 460, he
 
 
 def document(title: str, institute: str, scope: str, generated_at: str, generated_by: str, body: str,
-             definitions: Sequence[str]) -> str:
+             definitions: Sequence[str], stamp: Optional[Dict[str, Any]] = None) -> str:
     notes = "".join(f"<li>{e(d)}</li>" for d in definitions)
+    institute = (stamp or {}).get("institute") or institute            # the institute's name, not the admin's
+    freshness = ""
+    if stamp:
+        freshness = (f'<div class="meta">Data as of {e(_when(stamp.get("data_as_of")))} UTC | Report created '
+                     f'{e(_when(stamp.get("report_created")))} UTC | Ref {e(stamp.get("run_ref"))} | '
+                     f'Rules {e(stamp.get("rules_version"))}</div>')
+        freshness += '<div class="meta">Working copy. Not an issued evidence pack: the numbers can change if marks or results change.</div>'
+        if stamp.get("note"):
+            freshness += f'<div class="meta">{e(stamp["note"])}</div>'
     return (f'<!doctype html><html><head><meta charset="utf-8"><title>{e(title)}</title><style>{CSS}</style></head><body>'
             f'<div class="inst">{e(institute)}</div><h1>{e(title)}</h1>'
-            f'<div class="meta">Scope: {e(scope)}</div>'
+            f'<div class="meta">Scope: {e(scope)}</div>{freshness}'
             f'<div class="meta">Generated {e(generated_at)} UTC by {e(generated_by)}</div><hr class="rule"/>'
             f'{body}<h2>How this report is worked out</h2><ul>{notes}</ul>'
             f'<div class="note">This report contains counts, averages and percentages only. No student is named.</div>'
@@ -123,13 +148,24 @@ def _stamp(report: Dict[str, Any]) -> str:
 def result_analysis_html(report: Dict[str, Any], institute: str, generated_by: str) -> str:
     s, rules = report["summary"], report["rules"]
     low = s["lowest_subject"]
+    tiny = s.get("state") == "suppressed"
+
+    def size(row: Dict[str, Any]) -> Any:
+        """A group's size, or the words that replace it when it is too small to show."""
+        return ("<10" if row.get("state") == "suppressed" else "hidden" if row.get("state") == "suppressed_neighbour"
+                else row["appeared"])
+
     body = cards([
-        ("Appeared", s["appeared"] or None, f"{s['passed']} passed, {s['failed']} failed" if s["appeared"] else None),
+        ("Appeared", "<10" if tiny else (s["appeared"] or None),
+         f"{s['passed']} passed, {s['failed']} failed" if s["appeared"] else None),
         ("Pass %", _num(s["pass_pct"], "%"), f"{_num(s['previous_pass_pct'], '%')} last semester" if s["previous_pass_pct"] is not None else None),
         ("Average CGPA", _num(s["average_cgpa"]), f"Highest {s['highest_cgpa']:g}, lowest {s['lowest_cgpa']:g}" if s["highest_cgpa"] is not None else None),
         ("Lowest subject", low["name"] if low else None, f"{low['pass_pct']:g}% pass, {low['n']} students" if low else None),
     ])
-    if not s["appeared"]:
+    if tiny:
+        body += (f"<p>Fewer than {rules['small_group']} students appeared in this selection, so no percentage, average or "
+                 f"count is shown.</p>")
+    elif not s["appeared"]:
         body += "<p>No results yet for this selection.</p>"
     else:
         subjects = [(x["name"], x["pass_pct"], x["pass_pct"] < rules["pass_target_percent"]) for x in report["subjects"] if x["pass_pct"] is not None]
@@ -139,12 +175,12 @@ def result_analysis_html(report: Dict[str, Any], institute: str, generated_by: s
         if report["programmes"]:
             body += "<h2>Programmes</h2>" + table(
                 ["Programme", "Appeared", "Passed", "Pass %", "Average CGPA"],
-                [[p["name"] + (" (below target)" if p["below_target"] else ""), p["appeared"], p["passed"],
-                  _pct_note(p["pass_pct"], p["small"]), _num(p["average_cgpa"])] for p in report["programmes"]],
+                [[p["name"] + (" (below target)" if p["below_target"] else ""), size(p), p["passed"],
+                  _pct_note(p["pass_pct"], p["state"] == "low_n"), _num(p["average_cgpa"])] for p in report["programmes"]],
                 numeric=[1, 2, 3, 4])
         body += "<h2>Subjects</h2>" + table(
             ["Subject", "Appeared", "Passed", "Pass %", "Mean", "Median", "Highest", "Lowest"],
-            [[x["name"], x["appeared"], x["passed"], _pct_note(x["pass_pct"], x["small"]),
+            [[x["name"], size(x), x["passed"], _pct_note(x["pass_pct"], x["state"] == "low_n"),
               _num(x["mean"]), _num(x["median"]), _num(x["highest"]), _num(x["lowest"])] for x in report["subjects"]],
             numeric=[1, 2, 3, 4, 5, 6, 7])
         if report["cgpa_distribution"]:
@@ -152,8 +188,10 @@ def result_analysis_html(report: Dict[str, Any], institute: str, generated_by: s
     return document("Result Analysis", institute, scope_words(report), _stamp(report), generated_by, body, [
         f"A student passes a semester when no subject has a failing grade ({', '.join(rules['fail_grades'])}). Pass % = passed / appeared.",
         "Subject pass % = students with a non-failing grade / students graded in that subject.",
-        f"Groups under {rules['small_group']} students are marked, because one student can move the percentage a lot.",
-        "Results marked as needing regeneration, and subjects without a grade, are left out."])
+        f"Groups under {rules['small_group']} students are hidden (the rate and the counts behind it are not printed). If only one "
+        f"part of a total is hidden, the next-smallest part is hidden too so it cannot be worked out by subtraction. Groups of "
+        f"{rules['small_group']} to {rules['low_number'] - 1} students are marked low number. A dash means no value exists.",
+        "Results marked as needing regeneration, and subjects without a grade, are left out."], report.get("stamp"))
 
 
 # ---- Data Check -------------------------------------------------------------------------------------------------------------
@@ -186,7 +224,8 @@ def data_check_html(report: Dict[str, Any], institute: str, generated_by: str) -
         "A course with no CO-PO matrix cannot have CO and PO attainment worked out.",
         "An exam with no covered COs cannot count towards CO attainment. Archived exams are not checked.",
         "An answer sheet is waiting for review when marking is not final yet.",
-        "A result marked as needing regeneration is left out of every number until it is regenerated."])
+        "A result marked as needing regeneration is left out of every number until it is regenerated."],
+        report.get("stamp"))
 
 
 # ---- CO / PO Attainment -------------------------------------------------------------------------------------------------------
@@ -222,6 +261,6 @@ def attainment_html(report: Dict[str, Any], institute: str, generated_by: str) -
                  for c in report["subjects"]])
     return document("CO / PO Attainment", institute, scope, _stamp(report), generated_by, body, [
         "CO scores are worked out the same way as the per-course Excel report: each exam's level comes from the share of students at or above the threshold (level bands set on the programme), weighted by the exam weight, with the course-exit (indirect) part added by weight. A CO is attained when its final score reaches the CO target.",
-        "PO % = the CO-PO weights of the attained COs / all the CO-PO weights for that PO x 100. The level is the PO % on a scale of 0 to 3. A programme's or batch's PO % is the mean over its courses that address the PO.",
+        "PO % = the CO-PO weights of the attained COs / all the CO-PO weights for that PO x 100. The level is the PO % on a scale of 0 to 3 (our own scale; NBA does not define one). A programme's or batch's PO % adds the attained weights of all its courses and divides by the total of their weights, so a course with more weight counts for more.",
         "Absent and malpractice students are left out. A course with no answer sheets, a pending review, or no programme level bands is listed with its reason and left out of the roll-ups, never counted as zero.",
-        "The app stores no PO target, so PO values are shown without one."])
+        "The app stores no PO target, so PO values are shown without one."], report.get("stamp"))

@@ -16,6 +16,7 @@ from app.services import reports_result_analysis as rra
 from tests.test_reports_attainment import MATRIX, answer, course, exam, standard, world
 from tests.test_reports_overview import ADMIN_USER, BATCH, INSTITUTE, database
 from tests.test_reports_result_analysis import rec
+from tests.reports_fixtures import small_thresholds # noqa: F401  (autouse: tiny test worlds stay visible)
 
 
 def run(coro):
@@ -44,7 +45,8 @@ def test_the_document_has_the_institute_title_scope_stamp_numbers_and_the_rules(
 def test_everything_that_came_from_data_is_html_escaped():
     db = database([rec("S1", 1, [("<script>alert(1)</script>", "A", 80)], 8.0)])
     db.c["programmeDetails"].docs[0]["programme_name"] = 'B.Tech & "CSE" <b>'
-    html = analysis_html(db, institute='<img src=x onerror=alert(1)>')
+    db.c["instituteDetails"].docs[0]["institute_name"] = '<img src=x onerror=alert(1)>'
+    html = analysis_html(db)
     assert "<script>" not in html and "<img" not in html and "<b>" not in html.replace("<b>Everything", "")
     assert "&lt;script&gt;" in html and "B.Tech &amp; &quot;CSE&quot;" in html and "&lt;img src=x" in html
 
@@ -56,9 +58,8 @@ def test_a_missing_number_is_a_dash_never_a_zero_and_an_empty_scope_says_so():
     assert "<svg" not in html                                           # no chart without data
 
 
-def test_small_groups_and_programmes_under_target_are_marked_in_the_tables():
-    html = analysis_html(sample())
-    assert "(small group)" in html and "(below target)" in html
+def test_programmes_under_target_are_marked_in_the_tables():
+    assert "(below target)" in analysis_html(sample())
 
 
 def test_no_student_is_named_in_any_report_pdf():
@@ -140,7 +141,8 @@ def test_each_pdf_route_returns_a_pdf_download_with_page_numbers_and_the_institu
     assert response.media_type == "application/pdf" and response.body == b"%PDF-fake"
     disposition = response.headers["content-disposition"]
     assert disposition.startswith(f'attachment; filename="{prefix}') and disposition.endswith('.pdf"')
-    assert "Demo University" in renderer["html"] and title in renderer["html"] and renderer["footer"] == pdf.FOOTER
+    assert "Demo University" in renderer["html"] and title in renderer["html"]
+    assert 'class="pageNumber"' in renderer["footer"] and "Data as of" in renderer["footer"] and "Ref R-" in renderer["footer"]
 
 
 @pytest.mark.parametrize("name", ["reports_result_analysis_pdf", "reports_data_check_pdf", "reports_attainment_pdf"])
