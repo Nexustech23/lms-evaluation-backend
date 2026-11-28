@@ -15,6 +15,7 @@ from app.services import reports_backlog as rb
 from app.services import reports_overview as ro
 from tests.test_reports_overview import ADMIN_USER, BATCH, INSTITUTE, OLD_BATCH, OTHER_INSTITUTE, database
 from tests.test_reports_result_analysis import rec
+from tests.reports_fixtures import small_thresholds # noqa: F401  (autouse: tiny test worlds stay visible)
 
 
 def run(coro):
@@ -241,7 +242,7 @@ def test_the_export_follows_the_chosen_word_for_a_backlog():
     db = database([rec("EN1", 1, [("M", "U", 10)], 6.0)], studentDetails=[student("EN1", "Asha")])
     db.c["instituteDetails"].docs[0]["reports_backlog_label"] = "Arrear"
     book = load_workbook(io.BytesIO(call("reports_backlog_at_risk_export", db).body))
-    assert book["Students"]["H1"].value == "Arrear" and "Arrear" in book["Report info"]["A10"].value
+    assert book["Students"]["H1"].value == "Arrear" and "Arrear" in book["Report info"]["A13"].value
 
 
 # ---- what the institute calls a backlog ---------------------------------------------------------------------------------

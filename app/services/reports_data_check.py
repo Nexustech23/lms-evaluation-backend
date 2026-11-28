@@ -12,7 +12,10 @@ from typing import Any, Dict, List, Optional
 from bson import ObjectId
 
 from app.services.evaluation_review import pending_review
-from app.services.reports_overview import load_scope, scope_filters, scope_summary
+from app.services.reports_overview import (
+    data_as_of, institute_name_of, load_scope, scope_filters, scope_summary, scope_text,
+)
+from app.services.reports_privacy import stamp
 
 LIST_LIMIT = 200                        # rows returned per list; the count always covers every row
 
@@ -79,10 +82,13 @@ async def build_data_check(db, institute_id: ObjectId, programme: Optional[str] 
 
     problems = len(courses) + len(exam_rows) + stale_total
     checks_ran = bool(subjects or exams)
+    as_of = data_as_of(ctx["every_record"], answers, subjects, exams)
     return {
         "scope": scope_summary(ctx),
         "filters": scope_filters(ctx),
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        "as_of": as_of,
+        "stamp": stamp("Data Check", scope_text(ctx), as_of, institute_name_of(ctx["institute"])),
         "checks_ran": checks_ran,
         "all_clear": checks_ran and problems == 0 and pending_total == 0,
         "summary": {

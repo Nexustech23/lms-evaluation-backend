@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from app.api.routers import reports_overview as router
 from app.services import reports_overview as ro
 from tests.test_bulk_update_apply import Db
+from tests.reports_fixtures import small_thresholds # noqa: F401  (autouse: tiny test worlds stay visible)
 
 INSTITUTE, OTHER_INSTITUTE, ADMIN_USER = ObjectId(), ObjectId(), ObjectId()
 PROGRAMME, OTHER_PROGRAMME = ObjectId(), ObjectId()
@@ -36,7 +37,8 @@ def record(student="S1", semester=1, grades=("A", "B"), cgpa=8.0, batch=BATCH, i
 
 def database(records=(), institute_type="college", **extra):
     collections = dict(
-        instituteDetails=[{"_id": INSTITUTE, "user_id": ADMIN_USER, "institute_type": institute_type}],
+        instituteDetails=[{"_id": INSTITUTE, "user_id": ADMIN_USER, "institute_type": institute_type,
+                           "institute_name": "Demo University"}],
         users=[{"_id": ADMIN_USER}],
         programmeDetails=[{"_id": PROGRAMME, "institute_id": INSTITUTE, "programme_name": "B.Tech CSE"},
                           {"_id": OTHER_PROGRAMME, "institute_id": INSTITUTE, "programme_name": "MBA"}],
@@ -143,7 +145,7 @@ def test_an_unknown_batch_and_bad_ids_are_refused():
 def test_the_rules_in_force_are_returned_so_the_screen_never_hard_codes_them():
     rules = overview(database())["rules"]
     assert rules == {"fail_grades": ["F", "U"], "pass_target_percent": 60.0, "at_risk_failed_papers": 2,
-                     "at_risk_min_cgpa": 5.0}
+                     "at_risk_min_cgpa": 5.0, "small_group": 1}
 
 
 def test_the_filters_list_programmes_batches_and_semesters():

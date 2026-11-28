@@ -13,6 +13,7 @@ from app.services import reports_overview as ro
 from tests.test_reports_overview import (
     ADMIN_USER, BATCH, INSTITUTE, OLD_BATCH, OTHER_INSTITUTE, PROGRAMME, _course, database, record,
 )
+from tests.reports_fixtures import small_thresholds # noqa: F401  (autouse: tiny test worlds stay visible)
 
 
 def run(coro):
