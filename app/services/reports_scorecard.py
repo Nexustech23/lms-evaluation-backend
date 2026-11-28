@@ -157,6 +157,8 @@ def _sentence(m: Dict[str, Any]) -> str:
                  f"({change['previous_passed']} of {change['previous_n']}). ")
         base += ("This is a clear change." if change["kind"] != "no_clear_change"
                  else "No clear change (within normal variation).")
+    elif change.get("kind") == "mixed_cohorts":
+        base += ". Last semester's figure mixes different batches, so no comparison is made; choose a batch to compare."
     else:
         base += "."
     if m["status"] in ("on_target", "below_target"):
@@ -189,7 +191,9 @@ async def build_scorecard(db, institute_id: ObjectId, programme: Optional[str] =
                  targets, hidden=p["reason"] == "small_group", shown=n,
                  coverage=min(1.0, n / students) if (n and students) else None)
     if m["value"] is not None:
-        m["change"] = _change(passed, n, p.get("previous_passed"), p.get("previous_n"))
+        # With no batch chosen, last semester's figure can mix different batches (cohorts), so it is not comparable.
+        m["change"] = ({"kind": "mixed_cohorts", "previous_pct": None} if p.get("previous_mixes_batches")
+                       else _change(passed, n, p.get("previous_passed"), p.get("previous_n")))
     measures.append(m)
 
     # course outcomes and programme outcomes
