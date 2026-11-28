@@ -47,10 +47,11 @@ class FakeSender:
     def __init__(self, fail=False):
         self.sent, self.fail = [], fail
 
-    async def send(self, to, subject, text, html):
+    async def send(self, to, subject, text, html, unsubscribe_link=""):
         if self.fail:
             raise RuntimeError("provider is down")
         self.sent.append((to, subject, text, html))
+        self.links = getattr(self, "links", []) + [unsubscribe_link]
 
 
 def user(db):
