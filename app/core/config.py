@@ -30,6 +30,15 @@ class Settings(BaseSettings):
     # Empty = the digest says "Open Reports in the app" without a link.
     REPORTS_APP_URL: str = ""
 
+    # Outgoing email for the Reports weekly digest, over plain SMTP (works with Amazon SES, ZeptoMail, Brevo, Zoho or any SMTP
+    # relay). All empty = nothing can be sent; the digest then records "not configured". Put the password only in the server's .env.
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USER: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_FROM: str = ""
+    SMTP_STARTTLS: bool = True
+
     # Login domain for auto-generated institute-student accounts. Not a real
     # deliverable mailbox — it's only ever used as the student's login id.
     STUDENT_EMAIL_DOMAIN: str = "students.local"

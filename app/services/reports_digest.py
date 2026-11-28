@@ -35,13 +35,13 @@ class NotConfigured(Exception):
 
 
 class Sender(Protocol):
-    async def send(self, to: str, subject: str, text: str, html: str) -> None: ...
+    async def send(self, to: str, subject: str, text: str, html: str, unsubscribe_link: str = "") -> None: ...
 
 
 class NullSender:
     """The default: refuses to send. A real sender (an email provider) is a separate, approved step."""
 
-    async def send(self, to: str, subject: str, text: str, html: str) -> None:
+    async def send(self, to: str, subject: str, text: str, html: str, unsubscribe_link: str = "") -> None:
         raise NotConfigured("No email provider is configured")
 
 
@@ -103,7 +103,8 @@ def _exceptions(overview: Dict[str, Any], board: Dict[str, Any]) -> List[str]:
     return out[:MAX_EXCEPTIONS]
 
 
-async def build_digest(db, institute_id: ObjectId, recipient_email: Optional[str] = None) -> Dict[str, Any]:
+async def build_digest(db, institute_id: ObjectId, recipient_email: Optional[str] = None,
+                       unsubscribe_link: str = "") -> Dict[str, Any]:
     """The digest for one institute as it would be sent now. Pure reading; nothing is sent or stored."""
     overview = await build_overview(db, institute_id)
     board = await build_board(db, institute_id)
@@ -126,6 +127,8 @@ async def build_digest(db, institute_id: ObjectId, recipient_email: Optional[str
     lines += ["", f"Open Reports: {link}" if link else "Open Reports in the app.",
               f"Data as of {as_of or 'not available'}. This message names no student.",
               "You can turn this summary off in the Reports settings."]
+    if unsubscribe_link:
+        lines.append(f"Stop these emails: {unsubscribe_link}")
     text = "\n".join(lines)
     esc = _html.escape
     items = "".join(f"<li><b>{esc(n['label'])}:</b> {esc(str(n['value'])) if n['value'] is not None else '-'}"
@@ -136,7 +139,8 @@ async def build_digest(db, institute_id: ObjectId, recipient_email: Optional[str
     cta = f'<p><a href="{esc(link)}">Open Reports</a></p>' if link else "<p>Open Reports in the app.</p>"
     body = (f"<div style='font-family:Arial,sans-serif;font-size:14px;color:#111'><h2 style='margin:0 0 8px'>{esc(institute)}: Reports summary</h2>"
             f"<ul>{items}</ul>{attention}{cta}<p style='color:#555;font-size:12px'>Data as of {esc(as_of or 'not available')}. "
-            f"This message names no student. You can turn this summary off in the Reports settings.</p></div>")
+            f"This message names no student. You can turn this summary off in the Reports settings."
+            + (f' <a href="{esc(unsubscribe_link)}">Stop these emails</a>' if unsubscribe_link else "") + "</p></div>")
     return {"subject": subject, "text": text, "html": body, "numbers": numbers, "exceptions": exceptions,
             "all_clear": all_clear, "has_link": bool(link), "to": mask(recipient_email), "built_at": now.isoformat(),
             "week": iso_week(now), "as_of": as_of}
@@ -146,7 +150,9 @@ async def build_digest(db, institute_id: ObjectId, recipient_email: Optional[str
 
 async def get_settings(db, institute_id: ObjectId) -> Dict[str, Any]:
     doc = await db[SETTINGS].find_one({"institute_id": institute_id}) or {}
-    return {"enabled": bool(doc.get("enabled", False)), "type": DIGEST_TYPE, "delivery": "not_configured"}
+    from app.services.reports_digest_email import smtp_configured
+    return {"enabled": bool(doc.get("enabled", False)), "type": DIGEST_TYPE,
+            "delivery": "configured" if smtp_configured() else "not_configured"}
 
 
 async def set_enabled(db, institute_id: ObjectId, user_id: str, enabled: bool) -> Dict[str, Any]:
@@ -187,7 +193,9 @@ async def send_digest(db, institute_id: ObjectId, user: Dict[str, Any], sender: 
     existing = await db[RUNS].find_one(key)
     if existing and existing["status"] in ("sent", "sending"):
         return {"status": "already_sent", "week": week}
-    digest = await build_digest(db, institute_id, email)
+    from app.services.reports_digest_email import unsubscribe_url        # imported here: that module imports this one
+    link = unsubscribe_url(institute_id, user["_id"])
+    digest = await build_digest(db, institute_id, email, link)
     fields = {"status": "sending", "started_at": datetime.now(timezone.utc), "subject": digest["subject"],
               "all_clear": digest["all_clear"], "to": digest["to"], "error": None}
     if existing:                                                     # a failed or not-configured try is retried, not duplicated
@@ -201,7 +209,7 @@ async def send_digest(db, institute_id: ObjectId, user: Dict[str, Any], sender: 
                 return {"status": "already_sent", "week": week}
             raise
     try:
-        await sender.send(email, digest["subject"], digest["text"], digest["html"])
+        await sender.send(email, digest["subject"], digest["text"], digest["html"], link)
         status, error = "sent", None
     except NotConfigured as exc:
         status, error = "not_configured", str(exc)
@@ -223,3 +231,12 @@ def require_email(user: Dict[str, Any]) -> str:
     if not email:
         raise HTTPException(status_code=400, detail="This account has no email address")
     return email
+
+
+async def audit_unsubscribe(db, institute_id: ObjectId, user_id: ObjectId) -> None:
+    """Remember that the digest was switched off from an email link (best effort)."""
+    try:
+        await db["reportAudit"].insert_one({"institute_id": institute_id, "run_id": None, "action": "digest_unsubscribed",
+                                            "by": str(user_id), "detail": {}, "at": datetime.now(timezone.utc)})
+    except Exception:                                                # pragma: no cover
+        pass

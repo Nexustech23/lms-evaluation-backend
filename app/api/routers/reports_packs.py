@@ -7,14 +7,14 @@
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import Response
+from fastapi.responses import HTMLResponse, Response
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel, Field
 
 from app.api.deps import get_current_identity
 from app.api.routers.reports_overview import XLSX, _admin, _pdf
 from app.db.mongodb import get_database
-from app.services import reports_board, reports_digest, reports_packs, reports_pdf, reports_scorecard
+from app.services import reports_board, reports_digest, reports_digest_email, reports_packs, reports_pdf, reports_scorecard
 
 router = APIRouter(dependencies=[Depends(get_current_identity)], tags=["reports"])
 public_router = APIRouter(tags=["reports"])
@@ -164,6 +164,30 @@ async def set_target(kpi: str, body: TargetRequest, identity: dict = Depends(get
     """Set (or change) one target. The old one is kept in the history; nothing is overwritten or deleted."""
     user, institute_id = await _admin(identity, db)
     return await reports_scorecard.set_target(db, institute_id, user, kpi, body.value, body.review_by)
+
+
+_PAGE = ("<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+         "<title>Reports summary email</title><body style='font-family:Arial,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem'>"
+         "{body}</body></html>")
+
+
+@public_router.get("/reports/digest/unsubscribe/{token}", response_class=HTMLResponse)
+async def unsubscribe_page(token: str):
+    """Opening the link only asks; nothing changes until the button is pressed (mail scanners open links on their own)."""
+    if reports_digest_email.read_unsubscribe_token(token) is None:
+        return HTMLResponse(_PAGE.format(body="<h1>This link is not valid</h1><p>It may be damaged or out of date.</p>"), status_code=400)
+    return HTMLResponse(_PAGE.format(body=(
+        "<h1>Stop the weekly Reports summary?</h1><p>You will stop getting this email. You can turn it back on in the Reports settings.</p>"
+        f"<form method='post' action='/api/reports/digest/unsubscribe/{token}'><button type='submit' style='padding:.6rem 1rem'>"
+        "Stop these emails</button></form>")))
+
+
+@public_router.post("/reports/digest/unsubscribe/{token}", response_class=HTMLResponse)
+async def unsubscribe_now(token: str, db: AsyncIOMotorDatabase = Depends(get_database)):
+    """Switches the digest off for the institute the signed token names. Also the target of a mail client's one-click unsubscribe."""
+    if not await reports_digest_email.unsubscribe(db, token):
+        return HTMLResponse(_PAGE.format(body="<h1>This link is not valid</h1>"), status_code=400)
+    return HTMLResponse(_PAGE.format(body="<h1>Done</h1><p>You will not get the weekly Reports summary any more.</p>"))
 
 
 @public_router.get("/reports/verify/{code}")
