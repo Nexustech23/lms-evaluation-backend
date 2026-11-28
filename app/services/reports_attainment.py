@@ -146,6 +146,21 @@ def _roll_up(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
             "po_weight_attained": round(weight_attained_all, 4), "po_weight_total": round(weight_total_all, 4)}
 
 
+def _po_finding(overall: Dict[str, Any], po_codes: List[str], target: Optional[float]) -> Optional[str]:
+    """One sentence about the programme outcomes against the institute's target, from a fixed template."""
+    values = {po: v["percent"] for po, v in (overall.get("po") or {}).items()}
+    if not values:
+        return None
+    if target is None:
+        return "No target is set for programme outcome attainment, so no gap is shown."
+    below = [po for po in po_codes if po in values and values[po] < target]
+    if not below:
+        return f"All {len(values)} programme outcomes are at or above the {target:g}% target."
+    worst = min(below, key=lambda po: values[po])
+    return (f"{len(below)} of {len(values)} programme outcomes are below the {target:g}% target; the furthest is {worst} at "
+            f"{values[worst]:g}% ({target - values[worst]:.1f} points below).")
+
+
 async def build_attainment(db, institute_id: ObjectId, programme: Optional[str] = None, batch: Optional[str] = None,
                            semester: Optional[int] = None) -> Dict[str, Any]:
     ctx = await load_scope(db, institute_id, programme, batch, semester, with_exams=False)
@@ -179,12 +194,16 @@ async def build_attainment(db, institute_id: ObjectId, programme: Optional[str] 
             out.append({"id": str(gid), "name": names(gid), **_roll_up(members)})
         return sorted(out, key=lambda g: str(g["name"] or ""))
 
+    from app.services.reports_scorecard import get_targets          # imported here: the scorecard imports this module
+    targets = await get_targets(db, institute_id)
     programmes = group("programme_id", lambda g: programme_name.get(g))
     batches = group("batch_id", lambda g: (batch_by_id.get(g) or {}).get("batch_name"))
     po_codes = sorted({po for r in po_rows for po in r["po"]}, key=co_excel._po_sort_key)
+    overall = _roll_up(usable)
+    po_target = (targets.get("po_attainment") or {}).get("value")
     return {
         **base, "too_many": False, "counts": counts, "po_codes": po_codes, "programmes": programmes, "batches": batches,
-        "overall": _roll_up(usable),
+        "overall": overall, "po_target": po_target, "findings": {"po": _po_finding(overall, po_codes, po_target)},
         "subjects": [{"id": r["id"], "name": r["name"], "code": r["code"], "status": r["status"], "semester": r["semester"],
                       "programme": programme_name.get(r["programme_id"]),
                       "batch": (batch_by_id.get(r["batch_id"]) or {}).get("batch_name"), "co": r["co"], "po": r["po"]}
