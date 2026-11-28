@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from app.api.deps import get_current_identity
 from app.api.routers.reports_overview import XLSX, _admin, _pdf
 from app.db.mongodb import get_database
-from app.services import reports_packs, reports_pdf, reports_scorecard
+from app.services import reports_board, reports_packs, reports_pdf, reports_scorecard
 
 router = APIRouter(dependencies=[Depends(get_current_identity)], tags=["reports"])
 public_router = APIRouter(tags=["reports"])
@@ -82,6 +82,17 @@ async def access_log(limit: int = Query(100, ge=1, le=reports_packs.LIST_LIMIT),
     """Who viewed or exported a list of named students, newest first."""
     _, institute_id = await _admin(identity, db)
     return {"items": await reports_packs.access_log(db, institute_id, limit)}
+
+
+# ---- the evaluation board -------------------------------------------------------------------------------------------------
+
+@router.get("/reports/board")
+async def evaluation_board(programme: Optional[str] = Query(None), batch: Optional[str] = Query(None),
+                           semester: Optional[int] = Query(None, ge=1, le=20), identity: dict = Depends(get_current_identity),
+                           db: AsyncIOMotorDatabase = Depends(get_database)):
+    """Where answer sheets are stuck: counts per stage with ageing, and by course. No student or faculty member is named."""
+    _, institute_id = await _admin(identity, db)
+    return await reports_board.build_board(db, institute_id, programme, batch, semester)
 
 
 # ---- the committee scorecard and its targets -------------------------------------------------------------------------------
