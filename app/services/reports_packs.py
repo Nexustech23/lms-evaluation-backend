@@ -27,6 +27,7 @@ from app.services import reports_attainment, reports_pdf, reports_result_analysi
 from app.services.pdf_render import render_html_to_pdf
 from app.services.reports_data_check import build_data_check
 from app.services.reports_result_analysis import build_result_analysis
+from app.services.reports_scorecard import build_scorecard
 
 RUNS = "reportRuns"
 AUDIT = "reportAudit"
@@ -40,6 +41,7 @@ PACKS = {
     "result-analysis": "Result Analysis",
     "attainment": "CO / PO Attainment",
     "data-check": "Data Check",
+    "scorecard": "Committee Scorecard",
 }
 
 
@@ -87,6 +89,8 @@ async def _build(db, institute_id: ObjectId, key: str, programme: Optional[str],
         return await build_result_analysis(db, institute_id, programme, batch, semester)
     if key == "data-check":
         return await build_data_check(db, institute_id, programme, batch, semester)
+    if key == "scorecard":
+        return await build_scorecard(db, institute_id, programme, batch, semester)
     report = await reports_attainment.build_attainment(db, institute_id, programme, batch, semester)
     if report.get("too_many"):
         raise HTTPException(status_code=400, detail="Too many courses in this scope; choose a programme or batch first")
@@ -104,6 +108,11 @@ def _counts(key: str, report: Dict[str, Any]) -> Dict[str, Any]:
         return {"courses_without_mapping": s["courses"]["count"], "courses": s["courses"]["of"],
                 "exams_without_cos": s["exams"]["count"], "exams": s["exams"]["of"],
                 "answer_sheets": s["evaluation"]["of"], "results_out_of_date": s["stale"]["count"]}
+    if key == "scorecard":
+        kpis = report["kpis"]
+        return {"measures": len(kpis), "below_target": sum(1 for k in kpis if k["status"] == "below_target"),
+                "on_target": sum(1 for k in kpis if k["status"] == "on_target"),
+                "targets_set": report.get("targets_set", 0)}
     return dict(report.get("counts") or {})
 
 
@@ -112,6 +121,8 @@ def _html(key: str, report: Dict[str, Any], institute: str, by: str) -> str:
         return reports_pdf.result_analysis_html(report, institute, by)
     if key == "data-check":
         return reports_pdf.data_check_html(report, institute, by)
+    if key == "scorecard":
+        return reports_pdf.scorecard_html(report, institute, by)
     return reports_pdf.attainment_html(report, institute, by)
 
 
@@ -120,7 +131,7 @@ def _workbook(key: str, report: Dict[str, Any], institute: str, by: str) -> Opti
         return reports_result_analysis.build_workbook(report, institute, by)
     if key == "attainment":
         return reports_attainment.build_workbook(report, institute, by)
-    return None                                                      # Data Check has no Excel version
+    return None                                                      # Data Check and the scorecard have no Excel version
 
 
 def cover_html(meta: Dict[str, Any]) -> str:

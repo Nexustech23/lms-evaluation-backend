@@ -12,9 +12,9 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel, Field
 
 from app.api.deps import get_current_identity
-from app.api.routers.reports_overview import XLSX, _admin
+from app.api.routers.reports_overview import XLSX, _admin, _pdf
 from app.db.mongodb import get_database
-from app.services import reports_packs
+from app.services import reports_packs, reports_pdf, reports_scorecard
 
 router = APIRouter(dependencies=[Depends(get_current_identity)], tags=["reports"])
 public_router = APIRouter(tags=["reports"])
@@ -82,6 +82,48 @@ async def access_log(limit: int = Query(100, ge=1, le=reports_packs.LIST_LIMIT),
     """Who viewed or exported a list of named students, newest first."""
     _, institute_id = await _admin(identity, db)
     return {"items": await reports_packs.access_log(db, institute_id, limit)}
+
+
+# ---- the committee scorecard and its targets -------------------------------------------------------------------------------
+
+@router.get("/reports/scorecard")
+async def scorecard(programme: Optional[str] = Query(None), batch: Optional[str] = Query(None),
+                    semester: Optional[int] = Query(None, ge=1, le=20), identity: dict = Depends(get_current_identity),
+                    db: AsyncIOMotorDatabase = Depends(get_database)):
+    _, institute_id = await _admin(identity, db)
+    return await reports_scorecard.build_scorecard(db, institute_id, programme, batch, semester)
+
+
+@router.get("/reports/scorecard/pdf")
+async def scorecard_pdf(programme: Optional[str] = Query(None), batch: Optional[str] = Query(None),
+                        semester: Optional[int] = Query(None, ge=1, le=20), identity: dict = Depends(get_current_identity),
+                        db: AsyncIOMotorDatabase = Depends(get_database)):
+    user, institute_id = await _admin(identity, db)
+    report = await reports_scorecard.build_scorecard(db, institute_id, programme, batch, semester)
+    name = user.get("fullName") or "-"
+    return await _pdf(reports_pdf.scorecard_html(report, name, name), "committee-scorecard", report)
+
+
+class TargetRequest(BaseModel):
+    value: float
+    review_by: Optional[str] = None
+
+
+@router.get("/reports/targets")
+async def targets(identity: dict = Depends(get_current_identity), db: AsyncIOMotorDatabase = Depends(get_database)):
+    """The targets the institute has set (none are pre-filled) and the six measures they can be set for."""
+    _, institute_id = await _admin(identity, db)
+    return {"targets": await reports_scorecard.get_targets(db, institute_id),
+            "measures": [{"key": k["key"], "label": k["label"], "direction": k["direction"],
+                          "definition": k["definition"]} for k in reports_scorecard.KPIS]}
+
+
+@router.put("/reports/targets/{kpi}")
+async def set_target(kpi: str, body: TargetRequest, identity: dict = Depends(get_current_identity),
+                     db: AsyncIOMotorDatabase = Depends(get_database)):
+    """Set (or change) one target. The old one is kept in the history; nothing is overwritten or deleted."""
+    user, institute_id = await _admin(identity, db)
+    return await reports_scorecard.set_target(db, institute_id, user, kpi, body.value, body.review_by)
 
 
 @public_router.get("/reports/verify/{code}")
