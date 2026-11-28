@@ -74,6 +74,65 @@ def _cgpa_distribution(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return bands if values else []
 
 
+MAX_HEATMAP_SUBJECTS = 40
+MARK_BIN = 5
+
+
+def _heatmap(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Subject x semester: how many sat it, how many failed. A cell from fewer than 10 students is hidden, never shown as 0."""
+    cells: Dict[Any, List[int]] = {}
+    for record in records:
+        semester = record.get("semester_no")
+        if not isinstance(semester, int):
+            continue
+        for subject in record.get("subjects") or []:
+            if not isinstance(subject, dict):
+                continue
+            grade = str(subject.get("grade") or "").strip().upper()
+            if not grade:
+                continue
+            name = str(subject.get("subject") or "").strip() or "-"
+            entry = cells.setdefault((name, semester), [0, 0])
+            entry[0] += 1
+            entry[1] += 1 if grade in FAIL_GRADES else 0
+    semesters = sorted({sem for _, sem in cells})
+    names = sorted({name for name, _ in cells})
+    rows = []
+    for name in names[:MAX_HEATMAP_SUBJECTS]:
+        row_cells = []
+        for sem in semesters:
+            appeared, failed = cells.get((name, sem), (0, 0))
+            pass_pct = _percent(appeared - failed, appeared) if appeared else None
+            cell = {"semester": sem, "state": group_state(appeared, pass_pct), "appeared": appeared or None,
+                    "failed": failed if appeared else None, "pass_pct": pass_pct}
+            if appeared and appeared < SMALL_GROUP:
+                cell.update({"appeared": None, "failed": None, "pass_pct": None})
+            row_cells.append(cell)
+        rows.append({"name": name, "cells": row_cells})
+    return {"semesters": semesters, "rows": rows, "truncated": len(names) > MAX_HEATMAP_SUBJECTS}
+
+
+def _marks_distribution(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Marks in bins of 5, each split into subject results with a passing and a failing grade, so the place where passing begins and
+    any pile-up just above it can be seen. Fewer than 10 marks: nothing is sent."""
+    bins = [{"from": low, "to": low + MARK_BIN, "passed": 0, "failed": 0} for low in range(0, 100, MARK_BIN)]
+    total = 0
+    for record in records:
+        for subject in record.get("subjects") or []:
+            if not isinstance(subject, dict):
+                continue
+            marks = _number(subject.get("marks"))
+            grade = str(subject.get("grade") or "").strip().upper()
+            if marks is None or not grade or marks < 0 or marks > 100:
+                continue
+            index = min(int(marks // MARK_BIN), len(bins) - 1)          # 100 belongs to the top bin
+            bins[index]["failed" if grade in FAIL_GRADES else "passed"] += 1
+            total += 1
+    if total < SMALL_GROUP:
+        return {"state": "suppressed" if total else "no_data", "total": None, "bins": []}
+    return {"state": "normal", "total": total, "bins": bins}
+
+
 async def build_result_analysis(db, institute_id: ObjectId, programme: Optional[str] = None,
                                 batch: Optional[str] = None, semester: Optional[int] = None) -> Dict[str, Any]:
     ctx = await load_scope(db, institute_id, programme, batch, semester)
@@ -160,6 +219,9 @@ async def build_result_analysis(db, institute_id: ObjectId, programme: Optional[
             "subjects": [] if hidden else [{"name": s["name"], "counts": s["grades"]} for s in subjects],
         },
         "cgpa_distribution": _cgpa_distribution(graded_for_cgpa),
+        "heatmap": {"semesters": [], "rows": [], "truncated": False} if hidden else _heatmap(ctx["records"]),
+        "marks_distribution": ({"state": "suppressed", "total": None, "bins": []} if hidden
+                               else _marks_distribution(records)),
         "rules": {"fail_grades": sorted(FAIL_GRADES), "pass_target_percent": PASS_TARGET_PERCENT,
                   "at_risk_failed_papers": AT_RISK_MIN_FAILED_PAPERS, "at_risk_min_cgpa": AT_RISK_MIN_CGPA,
                   "small_group": SMALL_GROUP, "low_number": LOW_NUMBER},
