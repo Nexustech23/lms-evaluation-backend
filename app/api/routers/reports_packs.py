@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from app.api.deps import get_current_identity
 from app.api.routers.reports_overview import XLSX, _admin, _pdf
 from app.db.mongodb import get_database
-from app.services import reports_board, reports_packs, reports_pdf, reports_scorecard
+from app.services import reports_board, reports_digest, reports_packs, reports_pdf, reports_scorecard
 
 router = APIRouter(dependencies=[Depends(get_current_identity)], tags=["reports"])
 public_router = APIRouter(tags=["reports"])
@@ -93,6 +93,35 @@ async def evaluation_board(programme: Optional[str] = Query(None), batch: Option
     """Where answer sheets are stuck: counts per stage with ageing, and by course. No student or faculty member is named."""
     _, institute_id = await _admin(identity, db)
     return await reports_board.build_board(db, institute_id, programme, batch, semester)
+
+
+# ---- the weekly digest (preview and settings only: nothing is sent until an email provider is approved) -------------------
+
+class DigestSettingsRequest(BaseModel):
+    enabled: bool
+
+
+@router.get("/reports/digest/preview")
+async def digest_preview(identity: dict = Depends(get_current_identity), db: AsyncIOMotorDatabase = Depends(get_database)):
+    """The digest exactly as it would be sent now, to the admin's own address. Nothing is sent or stored."""
+    user, institute_id = await _admin(identity, db)
+    digest = await reports_digest.build_digest(db, institute_id, user.get("email"))
+    return {**digest, "settings": await reports_digest.get_settings(db, institute_id)}
+
+
+@router.get("/reports/digest/settings")
+async def digest_settings(identity: dict = Depends(get_current_identity), db: AsyncIOMotorDatabase = Depends(get_database)):
+    _, institute_id = await _admin(identity, db)
+    return {**await reports_digest.get_settings(db, institute_id),
+            "recent": await reports_digest.recent_runs(db, institute_id)}
+
+
+@router.put("/reports/digest/settings")
+async def set_digest_settings(body: DigestSettingsRequest, identity: dict = Depends(get_current_identity),
+                              db: AsyncIOMotorDatabase = Depends(get_database)):
+    """Turn the weekly digest on or off. While no email provider is configured, turning it on sends nothing."""
+    _, institute_id = await _admin(identity, db)
+    return await reports_digest.set_enabled(db, institute_id, identity["user_id"], body.enabled)
 
 
 # ---- the committee scorecard and its targets -------------------------------------------------------------------------------
