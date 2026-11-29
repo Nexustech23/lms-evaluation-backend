@@ -220,6 +220,25 @@ def _overview_findings(points: List[Dict[str, Any]], grades: List[Dict[str, Any]
     return {"pass_trend": trend, "grades": grade}
 
 
+def _previous_backlog(records: List[Dict[str, Any]], semester: Optional[int], current_students: Set[Any]) -> Optional[int]:
+    """Students with a backlog counting results up to the semester before the chosen one, for the "since last semester" change.
+    The tile counts every semester in the selection, so a change is only given when that is the same thing as "up to the chosen
+    semester" (nothing later exists) and the same students are in both (nobody new has appeared), and the earlier group is not
+    small. Otherwise there is no figure, and the page says nothing rather than a misleading change."""
+    if not semester or semester < 2:
+        return None
+    if any(isinstance(r.get("semester_no"), int) and r["semester_no"] > semester for r in records):
+        return None
+    earlier: Dict[str, int] = {}
+    for record in records:
+        number = record.get("semester_no")
+        if isinstance(number, int) and number <= semester - 1:
+            earlier[str(record.get("student_id"))] = earlier.get(str(record.get("student_id")), 0) + _failed(record)
+    if len(earlier) < SMALL_GROUP or set(earlier) != current_students:
+        return None
+    return sum(1 for failed in earlier.values() if failed >= 1)
+
+
 def _headline(semester: Optional[int], tiles: Dict[str, Any], pending: int, support: Optional[int]) -> Dict[str, Any]:
     """One plain sentence for the top of the hub, from a fixed template (no AI). Nothing is said about a group under 10 students."""
     p = tiles["pass_percent"]
@@ -273,6 +292,7 @@ async def build_overview(db, institute_id: ObjectId, programme: Optional[str] = 
             entry["cgpa"] = cgpa                                    # the latest semester's cumulative CGPA wins
     with_results = len(by_student)
     backlog_students = [s for s in by_student.values() if s["failed"] >= 1]
+    previous_backlog = _previous_backlog(records, semester, set(by_student))
     at_risk = [s for s in by_student.values()
                if s["failed"] >= AT_RISK_MIN_FAILED_PAPERS or (s["cgpa"] is not None and s["cgpa"] < AT_RISK_MIN_CGPA)]
 
@@ -313,6 +333,7 @@ async def build_overview(db, institute_id: ObjectId, programme: Optional[str] = 
                           of=None if results_hidden else with_results,
                           reason="small_group" if results_hidden else "no_results",
                           papers=None if results_hidden else sum(s["failed"] for s in by_student.values()),
+                          previous=None if results_hidden else previous_backlog,
                           state="suppressed" if results_hidden else group_state(with_results)),
         "at_risk": _tile(len(at_risk) if with_results and not results_hidden else None,
                          of=None if results_hidden else with_results,

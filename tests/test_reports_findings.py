@@ -86,3 +86,32 @@ def test_the_headline_is_quiet_about_a_hidden_group_and_says_when_there_is_nothi
 def test_trend_points_carry_the_semesters_average_cgpa_for_the_tile_sparkline():
     pts = run(ro.build_overview(database(cohort(12, 1, prefix="A") + cohort(12, 2, prefix="B")), INSTITUTE))["pass_trend"]["points"]
     assert [p["average_cgpa"] for p in pts] == [8.0, 8.0]
+
+
+def _tile_backlog(records, **kw):
+    return run(ro.build_overview(database(records), INSTITUTE, **kw))["tiles"]["backlogs"]
+
+
+def test_backlog_change_is_students_with_a_backlog_now_against_up_to_the_semester_before_golden_hand_worked():
+    from tests.golden_reports import ANSWER_KEY, world
+    out = run(ro.build_overview(world(), INSTITUTE, batch=str(BATCH), semester=2))["tiles"]["backlogs"]
+    assert out["value"] == ANSWER_KEY["backlog"]["students"] == 25          # hand-worked: 20 in semester 1, 5 more in semester 2
+    assert out["previous"] == ANSWER_KEY["sem1"]["failed_students"] == 20
+    both = run(ro.build_overview(world(), INSTITUTE, semester=2))["tiles"]["backlogs"]
+    assert (both["value"], both["previous"]) == (28, 23)                    # three MBA students failed Finance in semester 1
+
+
+def test_backlog_change_counts_the_same_students_each_time():
+    same = _tile_backlog(cohort(12, 1, failing=3, prefix="A") + cohort(12, 2, failing=0, prefix="A"))
+    assert (same["value"], same["previous"]) == (3, 3)                      # nobody new failed: no change
+    worse = _tile_backlog(cohort(12, 1, failing=3, prefix="A")
+                          + [rec(f"A{i}", 2, [("Maths", "U" if i < 5 else "A", 30 if i < 5 else 80)], 4.0, batch=BATCH) for i in range(12)])
+    assert (worse["value"], worse["previous"]) == (5, 3)
+
+
+def test_backlog_change_is_left_out_when_it_would_mislead():
+    base = cohort(12, 1, failing=3, prefix="A")
+    assert _tile_backlog(base)["previous"] is None                           # only semester 1: nothing before it
+    assert _tile_backlog(base + cohort(12, 2, prefix="A") + cohort(12, 3, prefix="A"), semester=2)["previous"] is None   # a later semester exists
+    assert _tile_backlog(base + cohort(12, 2, prefix="A") + cohort(12, 2, prefix="B"))["previous"] is None    # new students appeared
+    assert _tile_backlog(cohort(9, 1, failing=3, prefix="A") + cohort(9, 2, prefix="A"))["previous"] is None   # group under 10: hidden
