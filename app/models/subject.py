@@ -2,6 +2,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List
 from bson import ObjectId
 
+from app.models.obe_fields import optional_label
+
 
 def to_object_id(value):
     if value is None:
@@ -78,6 +80,7 @@ def create_subject_document(data: Dict[str, Any], created_by: str) -> Dict[str, 
 
         "subject_name": data.get("subject_name"),
         "subject_code": data.get("subject_code"),
+        "course_type": optional_label(data.get("course_type"), "course_type"),
 
         "semester": int(data.get("semester", 0)),
         "credits": int(data.get("credits", 0)),
@@ -115,6 +118,9 @@ def update_subject_document(data: Dict[str, Any], updated_by: str) -> Dict[str, 
         if field in data and data[field]:
             update_fields[field] = to_object_id(data[field])
 
+    if "course_type" in data:
+        update_fields["course_type"] = optional_label(data["course_type"], "course_type")
+
     if "co_list" in data:
         update_fields["co"] = validate_co_list(data["co_list"])
 
@@ -133,6 +139,7 @@ def serialize_subject(doc: Dict[str, Any]) -> Dict[str, Any] | None:
 
         "subject_name": doc.get("subject_name"),
         "subject_code": doc.get("subject_code"),
+        "course_type": doc.get("course_type"),
 
         "semester": doc.get("semester"),
         "credits": doc.get("credits"),

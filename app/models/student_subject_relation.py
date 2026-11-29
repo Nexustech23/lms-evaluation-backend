@@ -2,6 +2,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 from bson import ObjectId
 
+from app.models.obe_fields import optional_label
+
 
 def create_student_subject_relation_document(data: Dict[str, Any]) -> Dict[str, Any]:
     now = datetime.now(timezone.utc)
@@ -16,6 +18,7 @@ def create_student_subject_relation_document(data: Dict[str, Any]) -> Dict[str, 
         "subject_id": ObjectId(data["subject_id"]),
 
         "semester": int(data.get("semester") or 0),
+        "section": optional_label(data.get("section"), "section"),
 
         "is_active": True,
         "is_deleted": False,
@@ -39,6 +42,7 @@ def serialize_student_subject_relation(doc: Dict[str, Any]) -> Optional[Dict[str
         "batch_id": str(doc.get("batch_id")) if doc.get("batch_id") else None,
         "subject_id": str(doc.get("subject_id")) if doc.get("subject_id") else None,
         "semester": doc.get("semester"),
+        "section": doc.get("section"),
         "is_active": doc.get("is_active"),
         "is_deleted": doc.get("is_deleted"),
         "created_at": doc.get("created_at"),

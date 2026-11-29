@@ -131,6 +131,7 @@ _INDEXES: dict[str, list[list[tuple[str, int]]]] = {
     "StudentSubjectRelationModel": [
         [("user_id", 1)],
         [("subject_id", 1)],
+        [("subject_id", 1), ("section", 1)],
     ],
     "contacts": [
         [("read", 1), ("created_at", -1)],
