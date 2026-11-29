@@ -22,7 +22,8 @@ from fastapi import HTTPException
 from openpyxl import Workbook
 
 from app.services import co_excel
-from app.services.reports_overview import load_scope, scope_filters, scope_summary
+from app.services.reports_overview import institute_name_of, load_scope, scope_filters, scope_summary, scope_text
+from app.services.reports_privacy import stamp
 from app.services.reports_result_analysis import _text_cell, _write_table, scope_words
 
 MAX_SUBJECTS = 40                       # courses worked out per request; more than this asks the admin to narrow the scope
@@ -84,7 +85,8 @@ def po_attainment(all_cos: List[str], scores: Dict[str, float], co_target: float
                 attained += weight
         if total > 0:
             result[po] = {"percent": round(attained / total * 100, 2),
-                          "level": round(round(attained / total * 100, 2) / 100 * PO_LEVEL_SCALE, 2)}
+                          "level": round(round(attained / total * 100, 2) / 100 * PO_LEVEL_SCALE, 2),
+                          "attained_weight": round(attained, 4), "total_weight": round(total, 4)}
     return result
 
 
@@ -118,7 +120,9 @@ async def subject_attainment(db, subject: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _roll_up(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Averages over the courses that have a value: a PO is the mean of the PO % of every course that addresses it."""
+    """A programme's or batch's PO % is the attained CO-PO weights of ALL its courses over the total of their weights
+    (sum over sum), so a course that carries more weight counts for more. The old plain mean of the courses' percentages
+    is kept as `mean_of_courses_percent`, only so the change can be shown side by side."""
     per_po: Dict[str, List[Dict[str, float]]] = {}
     attained = total = 0
     for r in rows:
@@ -126,12 +130,35 @@ def _roll_up(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         total += len(r["co"])
         for po, value in r["po"].items():
             per_po.setdefault(po, []).append(value)
-    return {
-        "subjects": len(rows), "co_attained": attained, "co_total": total,
-        "po": {po: {"percent": round(sum(v["percent"] for v in vals) / len(vals), 1),
-                    "level": round(sum(v["level"] for v in vals) / len(vals), 2), "subjects": len(vals)}
-               for po, vals in per_po.items()},
-    }
+    po_out: Dict[str, Dict[str, Any]] = {}
+    weight_attained_all = weight_total_all = 0.0
+    for po, vals in per_po.items():
+        weight_total = sum(v.get("total_weight", 0) for v in vals)
+        weight_attained = sum(v.get("attained_weight", 0) for v in vals)
+        percent = round(weight_attained / weight_total * 100, 1) if weight_total else None
+        if percent is None:
+            continue
+        weight_attained_all += weight_attained
+        weight_total_all += weight_total
+        po_out[po] = {"percent": percent, "level": round(percent / 100 * PO_LEVEL_SCALE, 2), "subjects": len(vals),
+                      "mean_of_courses_percent": round(sum(v["percent"] for v in vals) / len(vals), 1)}
+    return {"subjects": len(rows), "co_attained": attained, "co_total": total, "po": po_out,
+            "po_weight_attained": round(weight_attained_all, 4), "po_weight_total": round(weight_total_all, 4)}
+
+
+def _po_finding(overall: Dict[str, Any], po_codes: List[str], target: Optional[float]) -> Optional[str]:
+    """One sentence about the programme outcomes against the institute's target, from a fixed template."""
+    values = {po: v["percent"] for po, v in (overall.get("po") or {}).items()}
+    if not values:
+        return None
+    if target is None:
+        return "No target is set for programme outcome attainment, so no gap is shown."
+    below = [po for po in po_codes if po in values and values[po] < target]
+    if not below:
+        return f"All {len(values)} programme outcomes are at or above the {target:g}% target."
+    worst = min(below, key=lambda po: values[po])
+    return (f"{len(below)} of {len(values)} programme outcomes are below the {target:g}% target; the furthest is {worst} at "
+            f"{values[worst]:g}% ({target - values[worst]:.1f} points below).")
 
 
 async def build_attainment(db, institute_id: ObjectId, programme: Optional[str] = None, batch: Optional[str] = None,
@@ -140,9 +167,13 @@ async def build_attainment(db, institute_id: ObjectId, programme: Optional[str] 
     batch_by_id, programme_name = ctx["batch_by_id"], ctx["programme_name"]
     # The report follows the semester only when the admin chose one; it does not default to the latest.
     subjects = [s for s in ctx["subjects"] if semester is None or s.get("semester") == semester]
+    created = datetime.now(timezone.utc).isoformat()
+    scope_line = scope_text({**ctx, "semester": semester}).replace("No semester with results", "All semesters")
     base = {
         "scope": {**scope_summary(ctx), "semester": semester, "semester_defaulted": False},
-        "filters": scope_filters(ctx), "generated_at": datetime.now(timezone.utc).isoformat(),
+        "filters": scope_filters(ctx), "generated_at": created, "as_of": created,
+        "stamp": stamp("CO / PO Attainment", scope_line, created, institute_name_of(ctx["institute"]),
+                       note="Worked out live from the answer sheets when this report was created."),
         "limit": MAX_SUBJECTS, "subjects_in_scope": len(subjects),
     }
     if len(subjects) > MAX_SUBJECTS:
@@ -163,12 +194,16 @@ async def build_attainment(db, institute_id: ObjectId, programme: Optional[str] 
             out.append({"id": str(gid), "name": names(gid), **_roll_up(members)})
         return sorted(out, key=lambda g: str(g["name"] or ""))
 
+    from app.services.reports_scorecard import get_targets          # imported here: the scorecard imports this module
+    targets = await get_targets(db, institute_id)
     programmes = group("programme_id", lambda g: programme_name.get(g))
     batches = group("batch_id", lambda g: (batch_by_id.get(g) or {}).get("batch_name"))
     po_codes = sorted({po for r in po_rows for po in r["po"]}, key=co_excel._po_sort_key)
+    overall = _roll_up(usable)
+    po_target = (targets.get("po_attainment") or {}).get("value")
     return {
         **base, "too_many": False, "counts": counts, "po_codes": po_codes, "programmes": programmes, "batches": batches,
-        "overall": _roll_up(usable),
+        "overall": overall, "po_target": po_target, "findings": {"po": _po_finding(overall, po_codes, po_target)},
         "subjects": [{"id": r["id"], "name": r["name"], "code": r["code"], "status": r["status"], "semester": r["semester"],
                       "programme": programme_name.get(r["programme_id"]),
                       "batch": (batch_by_id.get(r["batch_id"]) or {}).get("batch_name"), "co": r["co"], "po": r["po"]}
@@ -201,15 +236,22 @@ def build_workbook(report: Dict[str, Any], institute_name: str, generated_by: st
 
     counts = report["counts"]
     info = [
-        ("Report", "CO / PO Attainment"), ("Institute", institute_name), ("Scope", scope_words(report, "All semesters")),
+        ("Report", "CO / PO Attainment"), ("Institute", report["stamp"].get("institute") or institute_name),
+        ("Scope", scope_words(report, "All semesters")),
         ("Courses in scope", counts.get("in_scope")), ("Courses worked out", counts.get("computed")),
-        ("Generated at (UTC)", report["generated_at"]), ("Generated by", generated_by),
+        ("Data as of", report["as_of"] + " (worked out live from the answer sheets when the report was created)"),
+        ("Report created (UTC)", report["generated_at"]),
+        ("Report reference", f"{report['stamp']['run_ref']} | rules {report['stamp']['rules_version']}"),
+        ("Status", report['stamp'].get("status") or "-"),
+        ("Generated by", generated_by),
         ("CO attainment", "Same rules as the per-course Excel report: each exam's level comes from the share of students at or "
                           "above the threshold (level bands set on the programme), weighted by the exam weight; the final CO "
                           "score adds the direct categories and the course-exit (indirect) category by weight. A CO is "
                           "attained when its final score reaches the CO target."),
         ("PO attainment", "PO % = the CO-PO weights of the attained COs / all the CO-PO weights for that PO x 100. "
-                          "Level = PO % / 100 x 3. A programme's or batch's PO % is the mean over its courses that address the PO."),
+                          "Level = PO % / 100 x 3 (our own 0 to 3 scale; NBA does not define one). A programme's or batch's PO % "
+                          "adds the attained weights of all its courses and divides by the total of their weights, so a course "
+                          "with more weight counts for more."),
         ("Left out", "Absent and malpractice students; courses with no answer sheets, a pending review, no CO-PO matrix "
                      "(for PO) or no programme level bands. Courses left out are listed, never counted as zero."),
         ("Limits", "No PO target is stored in the app, so PO values are shown without a target. No student is named."),

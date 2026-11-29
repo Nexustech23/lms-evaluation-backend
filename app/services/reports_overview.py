@@ -16,6 +16,7 @@ from fastapi import HTTPException
 from app.models.institute import institute_type_of
 from app.models.transcript import TRANSCRIPT_COLLECTION
 from app.services.evaluation_review import pending_review
+from app.services.reports_privacy import SMALL_GROUP, group_state, stamp
 
 FAIL_GRADES = {"U", "F"}                # a subject with one of these grades is a backlog
 PASS_TARGET_PERCENT = 60.0              # a programme under this pass % is listed under "needs attention"
@@ -47,6 +48,24 @@ def _mean(values: List[float]) -> Optional[float]:
 def backlog_label_of(institute: Optional[Dict[str, Any]]) -> str:
     value = (institute or {}).get("reports_backlog_label")
     return value if value in BACKLOG_LABELS else DEFAULT_BACKLOG_LABEL
+
+
+def institute_name_of(institute: Optional[Dict[str, Any]]) -> Optional[str]:
+    """The institute's own name (never the admin's name)."""
+    name = (institute or {}).get("institute_name")
+    return name.strip() if isinstance(name, str) and name.strip() else None
+
+
+def data_as_of(*groups: Iterable[Dict[str, Any]]) -> Optional[str]:
+    """The latest time any record in the groups was created, changed, evaluated or reviewed: the data is correct up to it."""
+    latest = None
+    for group in groups:
+        for doc in group:
+            for key in ("updated_at", "created_at", "evaluated_at", "reviewed_at"):
+                value = doc.get(key)
+                if isinstance(value, datetime) and (latest is None or value > latest):
+                    latest = value
+    return _iso(latest)
 
 
 def _object_id(value: Optional[str], name: str) -> Optional[ObjectId]:
@@ -179,6 +198,74 @@ def scope_summary(ctx: Dict[str, Any]) -> Dict[str, Any]:
             "semester": ctx["semester"], "semester_defaulted": ctx["semester_defaulted"]}
 
 
+def _overview_findings(points: List[Dict[str, Any]], grades: List[Dict[str, Any]], total: int, hidden: bool) -> Dict[str, Any]:
+    """One plain sentence for each hub chart, from fixed templates (no AI). Nothing is said about a group under 10 students."""
+    trend = None
+    if points:
+        last = points[-1]
+        if len(points) == 1:
+            trend = f"Pass % is {last['pass_pct']:g}% in semester {last['semester']}."
+        else:
+            before = points[-2]
+            move = "up" if last["pass_pct"] > before["pass_pct"] else "down" if last["pass_pct"] < before["pass_pct"] else "level"
+            trend = (f"Pass % was {last['pass_pct']:g}% in semester {last['semester']}"
+                     + ("" if move == "level" else f", {move} from {before['pass_pct']:g}% in semester {before['semester']}")
+                     + ("." if move != "level" else f", the same as semester {before['semester']}."))
+    grade = None
+    if grades and total and not hidden:
+        top = max(grades, key=lambda g: g["count"])
+        failing = sum(g["count"] for g in grades if g["grade"] in FAIL_GRADES)
+        grade = (f"The most common grade is {top['grade']} ({_percent(top['count'], total):g}% of {total} grades); "
+                 f"{_percent(failing, total):g}% are failing grades ({'/'.join(sorted(FAIL_GRADES))}).")
+    return {"pass_trend": trend, "grades": grade}
+
+
+def _previous_backlog(records: List[Dict[str, Any]], semester: Optional[int], current_students: Set[Any]) -> Optional[int]:
+    """Students with a backlog counting results up to the semester before the chosen one, for the "since last semester" change.
+    The tile counts every semester in the selection, so a change is only given when that is the same thing as "up to the chosen
+    semester" (nothing later exists) and the same students are in both (nobody new has appeared), and the earlier group is not
+    small. Otherwise there is no figure, and the page says nothing rather than a misleading change."""
+    if not semester or semester < 2:
+        return None
+    if any(isinstance(r.get("semester_no"), int) and r["semester_no"] > semester for r in records):
+        return None
+    earlier: Dict[str, int] = {}
+    for record in records:
+        number = record.get("semester_no")
+        if isinstance(number, int) and number <= semester - 1:
+            earlier[str(record.get("student_id"))] = earlier.get(str(record.get("student_id")), 0) + _failed(record)
+    if len(earlier) < SMALL_GROUP or set(earlier) != current_students:
+        return None
+    return sum(1 for failed in earlier.values() if failed >= 1)
+
+
+def _headline(semester: Optional[int], tiles: Dict[str, Any], pending: int, support: Optional[int]) -> Dict[str, Any]:
+    """One plain sentence for the top of the hub, from a fixed template (no AI). Nothing is said about a group under 10 students."""
+    p = tiles["pass_percent"]
+    parts: List[str] = []
+    if p["value"] is not None:
+        parts.append(f"pass {p['value']:g}% ({p['passed']} of {p['of']} students)")
+    if support:
+        parts.append(f"{support} student{'s' if support != 1 else ''} need follow-up")
+    fixes = (tiles["data_checks"]["value"] or 0) + (pending or 0)
+    if fixes:
+        parts.append(f"{fixes} item{'s' if fixes != 1 else ''} to fix")
+    where = f"Semester {semester}: " if semester else ""
+    if not parts:
+        text = f"{where}no results to summarise yet." if where else "No results to summarise yet."
+    else:
+        text = where + ", ".join(parts) + "."
+    return {"text": text, "needs_action": bool(support or fixes), "all_clear": bool(p["value"] is not None and not support and not fixes)}
+
+
+def scope_text(ctx: Dict[str, Any]) -> str:
+    """The scope in plain words, for the stamp."""
+    programme = next((p.get("programme_name") for p in ctx["programmes"] if p["_id"] == ctx["programme_id"]), None)
+    batch = (ctx["batch_by_id"].get(ctx["batch_id"]) or {}).get("batch_name") if ctx["batch_id"] else None
+    semester = f"Semester {ctx['semester']}" if ctx["semester"] else "No semester with results"
+    return f"{semester} | {programme or 'All programmes'} | {batch or 'All batches'}"
+
+
 async def build_overview(db, institute_id: ObjectId, programme: Optional[str] = None, batch: Optional[str] = None,
                          semester: Optional[int] = None) -> Dict[str, Any]:
     ctx = await load_scope(db, institute_id, programme, batch, semester)
@@ -205,14 +292,23 @@ async def build_overview(db, institute_id: ObjectId, programme: Optional[str] = 
             entry["cgpa"] = cgpa                                    # the latest semester's cumulative CGPA wins
     with_results = len(by_student)
     backlog_students = [s for s in by_student.values() if s["failed"] >= 1]
+    previous_backlog = _previous_backlog(records, semester, set(by_student))
     at_risk = [s for s in by_student.values()
                if s["failed"] >= AT_RISK_MIN_FAILED_PAPERS or (s["cgpa"] is not None and s["cgpa"] < AT_RISK_MIN_CGPA)]
 
-    # -- the tiles
+    # -- the tiles. A rate from a group under SMALL_GROUP students is removed, not just marked.
     current, previous = _pass_summary(semester_records), _pass_summary(previous_records)
     courses_without_co_po = sum(1 for s in subjects if not s.get("co_po_matrix"))
     exams_without_cos = sum(1 for e in exams if not e.get("covered_cos"))
     checks_ran = bool(subjects or exams)
+    pass_state = group_state(current["n"], current["pass_pct"])
+    pass_hidden = pass_state == "suppressed"
+    cgpa_n = sum(1 for r in semester_records if _number(r.get("cgpa")) is not None)
+    cgpa_state = group_state(cgpa_n)
+    cgpa_hidden = cgpa_state == "suppressed"
+    prev_cgpa_n = sum(1 for r in previous_records if _number(r.get("cgpa")) is not None)
+    previous_mixes = batch_id is None and len({r.get("batch_id") for r in previous_records}) > 1
+    results_hidden = 0 < with_results < SMALL_GROUP
     tiles = {
         "students": _tile(len(students)),
         "exams": _tile(len(exams)),
@@ -220,14 +316,29 @@ async def build_overview(db, institute_id: ObjectId, programme: Optional[str] = 
                             pending=pending_answers, reason="no_answers"),
         "data_checks": _tile(courses_without_co_po + exams_without_cos + stale_results if checks_ran else None,
                              reason="nothing_to_check", courses=courses_without_co_po, exams=exams_without_cos,
-                             stale=stale_results),
-        "pass_percent": _tile(current["pass_pct"], of=current["n"], previous=previous["pass_pct"],
-                              reason="no_results", passed=current["passed"]),
-        "average_cgpa": _tile(_mean_cgpa(semester_records), previous=_mean_cgpa(previous_records),
-                              reason="no_results"),
-        "backlogs": _tile(len(backlog_students) if with_results else None, of=with_results, reason="no_results",
-                          papers=sum(s["failed"] for s in by_student.values())),
-        "at_risk": _tile(len(at_risk) if with_results else None, of=with_results, reason="no_results"),
+                             stale=stale_results, courses_total=len(subjects), exams_total=len(exams)),
+        "pass_percent": _tile(None if pass_hidden else current["pass_pct"], of=None if pass_hidden else current["n"],
+                              previous=previous["pass_pct"] if previous["n"] >= SMALL_GROUP and not pass_hidden else None,
+                              reason="small_group" if pass_hidden else "no_results",
+                              passed=None if pass_hidden else current["passed"], state=pass_state,
+                              previous_mixes_batches=previous_mixes,
+                              previous_n=previous["n"] if previous["n"] >= SMALL_GROUP and not pass_hidden else None,
+                              previous_passed=(previous["passed"]
+                                               if previous["n"] >= SMALL_GROUP and not pass_hidden else None)),
+        "average_cgpa": _tile(None if cgpa_hidden else _mean_cgpa(semester_records),
+                              previous=(_mean_cgpa(previous_records)
+                                        if prev_cgpa_n >= SMALL_GROUP and not cgpa_hidden else None),
+                              reason="small_group" if cgpa_hidden else "no_results", state=cgpa_state),
+        "backlogs": _tile(len(backlog_students) if with_results and not results_hidden else None,
+                          of=None if results_hidden else with_results,
+                          reason="small_group" if results_hidden else "no_results",
+                          papers=None if results_hidden else sum(s["failed"] for s in by_student.values()),
+                          previous=None if results_hidden else previous_backlog,
+                          state="suppressed" if results_hidden else group_state(with_results)),
+        "at_risk": _tile(len(at_risk) if with_results and not results_hidden else None,
+                         of=None if results_hidden else with_results,
+                         reason="small_group" if results_hidden else "no_results",
+                         state="suppressed" if results_hidden else group_state(with_results)),
     }
 
     # -- the pass % trend, for one cohort so that semester 1 .. n follow the same students
@@ -238,11 +349,14 @@ async def build_overview(db, institute_id: ObjectId, programme: Optional[str] = 
     elif trend_batch is None and len(cohort_batches) == 1:
         trend_batch = next(iter(cohort_batches))
     trend_records = [r for r in records if trend_batch is None or r.get("batch_id") == trend_batch]
-    pass_trend = []
+    pass_trend, hidden_semesters = [], []
     for number in sorted({r["semester_no"] for r in trend_records if isinstance(r.get("semester_no"), int)}):
         summary = _pass_summary([r for r in trend_records if r["semester_no"] == number])
-        if summary["n"]:
-            pass_trend.append({"semester": number, **summary})
+        if summary["n"] >= SMALL_GROUP:
+            pass_trend.append({"semester": number, **summary, "state": group_state(summary["n"], summary["pass_pct"]),
+                               "average_cgpa": _mean_cgpa([r for r in trend_records if r["semester_no"] == number])})
+        elif summary["n"]:
+            hidden_semesters.append(number)                      # a point from a tiny group is left off the line
 
     # -- the grade distribution of the selected semester
     counts: Dict[str, int] = {}
@@ -261,7 +375,7 @@ async def build_overview(db, institute_id: ObjectId, programme: Optional[str] = 
             continue
         summary = _pass_summary([r for r in semester_records
                                  if (batch_by_id.get(r.get("batch_id")) or {}).get("programme_id") == programme_key])
-        if summary["n"] and summary["pass_pct"] < PASS_TARGET_PERCENT:
+        if summary["n"] >= SMALL_GROUP and summary["pass_pct"] < PASS_TARGET_PERCENT:
             low_pass.append(programme_name.get(programme_key) or "-")
     attention = [item for item in (
         {"key": "no_co_mapping", "count": courses_without_co_po, "of": len(subjects), "report": "data-check"},
@@ -274,17 +388,22 @@ async def build_overview(db, institute_id: ObjectId, programme: Optional[str] = 
     ) if item["count"]]
 
     dates = [d for d in (r.get("updated_at") or r.get("created_at") for r in records) if isinstance(d, datetime)]
+    as_of = data_as_of(records, ctx["answers"], subjects, exams)
+    findings = _overview_findings(pass_trend, grade_distribution, total_grades, pass_hidden)
+    headline = _headline(semester, tiles, pending_answers, len(at_risk) if with_results and not results_hidden else None)
     return {
         "scope": scope_summary(ctx),
         "as_of": _iso(max(dates)) if dates else None,
+        "stamp": stamp("Overview", scope_text(ctx), as_of, institute_name_of(ctx["institute"])),
         "filters": scope_filters(ctx),
         "coverage": {"students": len(students), "with_results": with_results},
         "labels": {"backlog": backlog_label_of(ctx["institute"])},
         "rules": {"fail_grades": sorted(FAIL_GRADES), "pass_target_percent": PASS_TARGET_PERCENT,
-                  "at_risk_failed_papers": AT_RISK_MIN_FAILED_PAPERS, "at_risk_min_cgpa": AT_RISK_MIN_CGPA},
-        "tiles": tiles,
+                  "at_risk_failed_papers": AT_RISK_MIN_FAILED_PAPERS, "at_risk_min_cgpa": AT_RISK_MIN_CGPA,
+                  "small_group": SMALL_GROUP, "pass_target_source": "default"},
+        "tiles": tiles, "findings": findings, "headline": headline,
         "pass_trend": {"batch": (batch_by_id.get(trend_batch) or {}).get("batch_name") if trend_batch else None,
-                       "points": pass_trend},
+                       "points": pass_trend, "hidden_semesters": hidden_semesters},
         "grade_distribution": {"semester": semester, "items": grade_distribution, "total": total_grades},
         "attention": {"items": attention, "all_clear": checks_ran and not attention},
     }

@@ -17,10 +17,11 @@ from openpyxl.styles import Alignment, Font
 
 from app.services.reports_overview import (
     AT_RISK_MIN_CGPA, AT_RISK_MIN_FAILED_PAPERS, FAIL_GRADES, GRADE_ORDER, PASS_TARGET_PERCENT, _failed, _grades,
-    _iso, _mean, _mean_cgpa, _number, _pass_summary, _percent, load_scope, scope_filters, scope_summary,
+    _iso, _mean, _mean_cgpa, _number, _pass_summary, _percent, data_as_of, institute_name_of, load_scope,
+    scope_filters, scope_summary, scope_text,
 )
+from app.services.reports_privacy import LOW_NUMBER, SMALL_GROUP, group_state, hidden_indexes, hide_fields, stamp
 
-SMALL_GROUP = 10                         # under this many students a percentage is shown with a "small group" note
 CGPA_BANDS = [(0, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10)]
 
 
@@ -49,13 +50,17 @@ def _subject_rows(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         appeared = sum(entry["grades"].values())
         passed = sum(count for grade, count in entry["grades"].items() if grade not in FAIL_GRADES)
         marks = entry["marks"]
-        rows.append({
-            "name": name, "appeared": appeared, "passed": passed, "pass_pct": _percent(passed, appeared),
+        pass_pct = _percent(passed, appeared)
+        row = {
+            "name": name, "appeared": appeared, "passed": passed, "pass_pct": pass_pct,
             "mean": round(sum(marks) / len(marks), 1) if marks else None,
             "median": round(statistics.median(marks), 1) if marks else None,
             "highest": max(marks) if marks else None, "lowest": min(marks) if marks else None,
-            "small": appeared < SMALL_GROUP, "grades": entry["grades"],
-        })
+            "small": appeared < LOW_NUMBER, "state": group_state(appeared, pass_pct), "grades": entry["grades"],
+        }
+        if appeared < SMALL_GROUP:                       # under 10: the rate and every count behind it are removed
+            hide_fields(row, ("appeared", "passed", "pass_pct", "mean", "median", "highest", "lowest", "grades"))
+        rows.append(row)
     return sorted(rows, key=lambda r: (r["pass_pct"] if r["pass_pct"] is not None else 101, r["name"]))
 
 
@@ -69,6 +74,65 @@ def _cgpa_distribution(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return bands if values else []
 
 
+MAX_HEATMAP_SUBJECTS = 40
+MARK_BIN = 5
+
+
+def _heatmap(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Subject x semester: how many sat it, how many failed. A cell from fewer than 10 students is hidden, never shown as 0."""
+    cells: Dict[Any, List[int]] = {}
+    for record in records:
+        semester = record.get("semester_no")
+        if not isinstance(semester, int):
+            continue
+        for subject in record.get("subjects") or []:
+            if not isinstance(subject, dict):
+                continue
+            grade = str(subject.get("grade") or "").strip().upper()
+            if not grade:
+                continue
+            name = str(subject.get("subject") or "").strip() or "-"
+            entry = cells.setdefault((name, semester), [0, 0])
+            entry[0] += 1
+            entry[1] += 1 if grade in FAIL_GRADES else 0
+    semesters = sorted({sem for _, sem in cells})
+    names = sorted({name for name, _ in cells})
+    rows = []
+    for name in names[:MAX_HEATMAP_SUBJECTS]:
+        row_cells = []
+        for sem in semesters:
+            appeared, failed = cells.get((name, sem), (0, 0))
+            pass_pct = _percent(appeared - failed, appeared) if appeared else None
+            cell = {"semester": sem, "state": group_state(appeared, pass_pct), "appeared": appeared or None,
+                    "failed": failed if appeared else None, "pass_pct": pass_pct}
+            if appeared and appeared < SMALL_GROUP:
+                cell.update({"appeared": None, "failed": None, "pass_pct": None})
+            row_cells.append(cell)
+        rows.append({"name": name, "cells": row_cells})
+    return {"semesters": semesters, "rows": rows, "truncated": len(names) > MAX_HEATMAP_SUBJECTS}
+
+
+def _marks_distribution(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Marks in bins of 5, each split into subject results with a passing and a failing grade, so the place where passing begins and
+    any pile-up just above it can be seen. Fewer than 10 marks: nothing is sent."""
+    bins = [{"from": low, "to": low + MARK_BIN, "passed": 0, "failed": 0} for low in range(0, 100, MARK_BIN)]
+    total = 0
+    for record in records:
+        for subject in record.get("subjects") or []:
+            if not isinstance(subject, dict):
+                continue
+            marks = _number(subject.get("marks"))
+            grade = str(subject.get("grade") or "").strip().upper()
+            if marks is None or not grade or marks < 0 or marks > 100:
+                continue
+            index = min(int(marks // MARK_BIN), len(bins) - 1)          # 100 belongs to the top bin
+            bins[index]["failed" if grade in FAIL_GRADES else "passed"] += 1
+            total += 1
+    if total < SMALL_GROUP:
+        return {"state": "suppressed" if total else "no_data", "total": None, "bins": []}
+    return {"state": "normal", "total": total, "bins": bins}
+
+
 async def build_result_analysis(db, institute_id: ObjectId, programme: Optional[str] = None,
                                 batch: Optional[str] = None, semester: Optional[int] = None) -> Dict[str, Any]:
     ctx = await load_scope(db, institute_id, programme, batch, semester)
@@ -80,6 +144,8 @@ async def build_result_analysis(db, institute_id: ObjectId, programme: Optional[
     cgpas = [c for c in (_number(r.get("cgpa")) for r in graded) if c is not None]
     subjects = _subject_rows(records)
     ranked = [s for s in subjects if s["pass_pct"] is not None]
+    overall_state = group_state(current["n"], current["pass_pct"])
+    hidden = overall_state == "suppressed"                   # fewer than 10 students in the whole scope
 
     programmes = []
     for key in {(batch_by_id.get(r.get("batch_id")) or {}).get("programme_id") for r in graded}:
@@ -90,9 +156,16 @@ async def build_result_analysis(db, institute_id: ObjectId, programme: Optional[
         programmes.append({
             "id": str(key), "name": programme_name.get(key) or "-", "appeared": summary["n"],
             "passed": summary["passed"], "pass_pct": summary["pass_pct"], "average_cgpa": _mean_cgpa(rows),
-            "small": summary["n"] < SMALL_GROUP,
+            "small": summary["n"] < LOW_NUMBER, "state": group_state(summary["n"], summary["pass_pct"]),
             "below_target": summary["pass_pct"] is not None and summary["pass_pct"] < PASS_TARGET_PERCENT,
         })
+    # Programmes split the students of the scope, so hiding one could be undone by subtraction from the shown total.
+    # hidden_indexes hides every part under 10 and, when exactly one is hidden, the next-smallest part as well.
+    for index in hidden_indexes([p["appeared"] for p in programmes]):
+        small = programmes[index]["appeared"] < SMALL_GROUP
+        hide_fields(programmes[index], ("appeared", "passed", "pass_pct", "average_cgpa"))
+        programmes[index]["below_target"] = False
+        programmes[index]["state"] = "suppressed" if small else "suppressed_neighbour"
     programmes.sort(key=lambda p: (p["pass_pct"] if p["pass_pct"] is not None else 101, p["name"]))
 
     overall: Dict[str, int] = {}
@@ -101,32 +174,72 @@ async def build_result_analysis(db, institute_id: ObjectId, programme: Optional[
             overall[grade] = overall.get(grade, 0) + 1
     total_grades = sum(overall.values())
     order = sorted(overall, key=_grade_key)
-    dates = [d for d in (r.get("updated_at") or r.get("created_at") for r in records) if isinstance(d, datetime)]
+    as_of = data_as_of(records)
+    findings = {"subject_pass": None, "cgpa": None, "fail_count": None, "marks": None}
+    if not hidden and ranked:
+        below = sum(1 for s in ranked if s["pass_pct"] < PASS_TARGET_PERCENT)
+        findings["subject_pass"] = (f"{ranked[0]['name']} has the lowest pass % ({ranked[0]['pass_pct']:g}%, {ranked[0]['appeared']} "
+                                    f"students); {below} of {len(ranked)} subjects are below the {PASS_TARGET_PERCENT:g}% mark.")
+    if not hidden and ranked:
+        visible = [s for s in ranked if s["appeared"] is not None]
+        failed_by = sorted(((s["appeared"] - s["passed"], s["name"], s["appeared"]) for s in visible), key=lambda x: (-x[0], x[1]))
+        total_failed = sum(f for f, _, _ in failed_by)
+        if failed_by and total_failed:
+            top = failed_by[0]
+            findings["fail_count"] = (f"{top[1]} has the most failures ({top[0]} of {top[2]} students); {total_failed} failing "
+                                      f"results across {sum(1 for f, _, _ in failed_by if f)} of {len(failed_by)} subjects.")
+        elif failed_by:
+            findings["fail_count"] = f"No student failed any of the {len(failed_by)} subjects shown."
+    bands = _cgpa_distribution(graded) if not hidden else []
+    if bands and sum(b["count"] for b in bands):
+        top_band = max(bands, key=lambda b: b["count"])
+        findings["cgpa"] = (f"Most students ({_percent(top_band['count'], sum(b['count'] for b in bands)):g}%) have a CGPA "
+                            f"between {top_band['from']} and {top_band['to']}.")
+    marks = _marks_distribution(records) if not hidden else {"state": "suppressed", "total": None, "bins": []}
+    if marks["bins"]:
+        top = max(marks["bins"], key=lambda b: b["passed"] + b["failed"])
+        failing = sum(b["failed"] for b in marks["bins"])
+        findings["marks"] = (f"Most marks ({_percent(top['passed'] + top['failed'], marks['total']):g}%) are between {top['from']} and "
+                             f"{top['to']}; {failing} of {marks['total']} subject results have a failing grade.")
+    previous_shown = before["n"] >= SMALL_GROUP and not hidden
+    if hidden:                                               # nothing from a scope of fewer than 10 students is sent
+        order, overall, total_grades, cgpas = [], {}, 0, []
+        graded_for_cgpa = []
+    else:
+        graded_for_cgpa = graded
 
     return {
         "scope": scope_summary(ctx),
         "filters": scope_filters(ctx),
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "as_of": _iso(max(dates)) if dates else None,
+        "as_of": as_of,
+        "stamp": stamp("Result Analysis", scope_text(ctx), as_of, institute_name_of(ctx["institute"])),
+        "findings": findings,
         "summary": {
-            "appeared": current["n"], "passed": current["passed"], "failed": current["n"] - current["passed"],
-            "pass_pct": current["pass_pct"], "previous_pass_pct": before["pass_pct"],
-            "average_cgpa": _mean(cgpas), "previous_average_cgpa": _mean_cgpa(previous),
+            "appeared": None if hidden else current["n"], "passed": None if hidden else current["passed"],
+            "failed": None if hidden else current["n"] - current["passed"],
+            "pass_pct": None if hidden else current["pass_pct"],
+            "previous_pass_pct": before["pass_pct"] if previous_shown else None,
+            "average_cgpa": _mean(cgpas),
+            "previous_average_cgpa": _mean_cgpa(previous) if previous_shown else None,
             "highest_cgpa": max(cgpas) if cgpas else None, "lowest_cgpa": min(cgpas) if cgpas else None,
             "lowest_subject": ({"name": ranked[0]["name"], "pass_pct": ranked[0]["pass_pct"],
-                                "n": ranked[0]["appeared"]} if ranked else None),
+                                "n": ranked[0]["appeared"]} if ranked and not hidden else None),
+            "state": overall_state,
         },
-        "programmes": programmes,
-        "subjects": [{k: v for k, v in s.items() if k != "grades"} for s in subjects],
+        "programmes": [] if hidden else programmes,
+        "subjects": [] if hidden else [{k: v for k, v in s.items() if k != "grades"} for s in subjects],
         "grades": {
             "order": order,
             "overall": [{"grade": g, "count": overall[g], "percent": _percent(overall[g], total_grades)} for g in order],
-            "subjects": [{"name": s["name"], "counts": s["grades"]} for s in subjects],
+            "subjects": [] if hidden else [{"name": s["name"], "counts": s["grades"]} for s in subjects],
         },
-        "cgpa_distribution": _cgpa_distribution(graded),
+        "cgpa_distribution": _cgpa_distribution(graded_for_cgpa),
+        "heatmap": {"semesters": [], "rows": [], "truncated": False} if hidden else _heatmap(ctx["records"]),
+        "marks_distribution": marks,
         "rules": {"fail_grades": sorted(FAIL_GRADES), "pass_target_percent": PASS_TARGET_PERCENT,
                   "at_risk_failed_papers": AT_RISK_MIN_FAILED_PAPERS, "at_risk_min_cgpa": AT_RISK_MIN_CGPA,
-                  "small_group": SMALL_GROUP},
+                  "small_group": SMALL_GROUP, "low_number": LOW_NUMBER},
     }
 
 
@@ -169,41 +282,57 @@ def build_workbook(report: Dict[str, Any], institute_name: str, generated_by: st
     summary = report["summary"]
     book = Workbook()
 
+    def appeared(row):
+        """The group size, or the words that replace it when the group is too small to show."""
+        return "<10" if row["state"] == "suppressed" else ("hidden" if row["state"] == "suppressed_neighbour"
+                                                           else row["appeared"])
+
+    def note(row):
+        return {"suppressed": "Hidden (under 10)", "suppressed_neighbour": "Hidden (protects a smaller group)",
+                "low_n": "Low number", "no_data": "-"}.get(row["state"], "")
+
     ws = book.active
     ws.title = "Subjects"
     _write_table(ws, ["Subject", "Appeared", "Passed", "Pass %", "Mean marks", "Median marks", "Highest", "Lowest",
-                      "Small group"],
-                 [[s["name"], s["appeared"], s["passed"], s["pass_pct"], s["mean"], s["median"], s["highest"],
-                   s["lowest"], "Yes" if s["small"] else "No"] for s in report["subjects"]])
+                      "Group size note"],
+                 [[s["name"], appeared(s), s["passed"], s["pass_pct"], s["mean"], s["median"], s["highest"],
+                   s["lowest"], note(s)] for s in report["subjects"]])
 
     ws = book.create_sheet("Programmes")
-    _write_table(ws, ["Programme", "Appeared", "Passed", "Pass %", "Average CGPA", "Below target"],
-                 [[p["name"], p["appeared"], p["passed"], p["pass_pct"], p["average_cgpa"],
-                   "Yes" if p["below_target"] else "No"] for p in report["programmes"]])
+    _write_table(ws, ["Programme", "Appeared", "Passed", "Pass %", "Average CGPA", "Below target", "Group size note"],
+                 [[p["name"], appeared(p), p["passed"], p["pass_pct"], p["average_cgpa"],
+                   "Yes" if p["below_target"] else "No", note(p)] for p in report["programmes"]])
 
     ws = book.create_sheet("Grades")
     order = report["grades"]["order"]
     _write_table(ws, ["Subject", *order],
-                 [[s["name"], *[s["counts"].get(g, 0) for g in order]] for s in report["grades"]["subjects"]])
+                 [[s["name"], *[(s["counts"].get(g, 0) if s["counts"] else "<10") for g in order]]
+                  for s in report["grades"]["subjects"]])
 
     ws = book.create_sheet("CGPA bands")
     _write_table(ws, ["CGPA band", "Students"], [[b["label"], b["count"]] for b in report["cgpa_distribution"]])
 
     rules = report["rules"]
+    st = report["stamp"]
     info = [
         ("Report", "Result Analysis"),
-        ("Institute", institute_name),
+        ("Institute", st.get("institute") or institute_name),
         ("Scope", scope_words(report)),
-        ("Students who appeared", summary["appeared"]),
+        ("Students who appeared", "<10" if summary["state"] == "suppressed" else summary["appeared"]),
         ("Pass %", summary["pass_pct"]),
         ("Data as of", report["as_of"] or "-"),
-        ("Generated at (UTC)", report["generated_at"]),
+        ("Report created (UTC)", report["generated_at"]),
+        ("Report reference", f"{st['run_ref']} | rules {st['rules_version']}"),
+        ("Status", st.get("status") or "-"),
         ("Generated by", generated_by),
         ("Pass rule", "A student passes a semester when no subject has a failing grade ("
                       + ", ".join(rules["fail_grades"]) + "). Pass % = passed / appeared."),
         ("Subject pass %", "Per subject: students with a non-failing grade / students graded in it."),
         ("Pass target", f"{rules['pass_target_percent']}% (programmes below it are marked)."),
-        ("Small group", f"Fewer than {rules['small_group']} students: treat the percentage with care."),
+        ("Small groups", f"Groups under {rules['small_group']} students are hidden: the rate and the counts behind it "
+                         f"are not in this file. If only one part of a total is hidden, the next-smallest part is hidden "
+                         f"too, so it cannot be worked out by subtraction. Groups of {rules['small_group']} to "
+                         f"{rules['low_number'] - 1} students are marked Low number. '-' means no value exists."),
         ("Left out", "Results marked as needing regeneration, and subjects without a grade."),
     ]
     ws = book.create_sheet("Report info")

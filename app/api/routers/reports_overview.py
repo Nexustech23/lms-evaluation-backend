@@ -21,7 +21,7 @@ from app.services import reports_attainment, reports_backlog
 from app.services import reports_pdf
 from app.services.pdf_render import render_html_to_pdf
 from app.services.reports_data_check import build_data_check
-from app.services.reports_overview import BACKLOG_LABELS, build_overview
+from app.services.reports_overview import BACKLOG_LABELS, build_overview, institute_name_of
 from app.services.reports_result_analysis import build_result_analysis, build_workbook
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -87,7 +87,7 @@ async def reports_result_analysis_export(
 ):
     user, institute_id = await _admin(identity, db)
     report = await build_result_analysis(db, institute_id, programme, batch, semester)
-    content = build_workbook(report, user.get("fullName") or "-", user.get("fullName") or "-")
+    content = build_workbook(report, report["stamp"].get("institute") or "-", user.get("fullName") or "-")
     name = f"result-analysis-{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.xlsx"
     return Response(content=content, media_type=XLSX, headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
@@ -126,7 +126,8 @@ async def reports_backlog_at_risk_export(
     shown = len(report["students"]["items"]) + len(report["not_cleared"]["items"])
     await reports_backlog.record_access(db, institute_id, identity["user_id"], "export", "backlog-at-risk",
                                         report["scope"], segment, shown)
-    content = reports_backlog.build_workbook(report, user.get("fullName") or "-", user.get("fullName") or "-")
+    institute = institute_name_of(await db["instituteDetails"].find_one({"_id": institute_id}))
+    content = reports_backlog.build_workbook(report, institute or "-", user.get("fullName") or "-")
     name = f"backlog-at-risk-{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.xlsx"
     return Response(content=content, media_type=XLSX, headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
@@ -174,16 +175,16 @@ async def reports_attainment_export(
     report = await reports_attainment.build_attainment(db, institute_id, programme, batch, semester)
     if report["too_many"]:
         raise HTTPException(status_code=400, detail="Too many courses in this scope; choose a programme or batch first")
-    content = reports_attainment.build_workbook(report, user.get("fullName") or "-", user.get("fullName") or "-")
+    content = reports_attainment.build_workbook(report, report["stamp"].get("institute") or "-", user.get("fullName") or "-")
     name = f"co-po-attainment-{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.xlsx"
     return Response(content=content, media_type=XLSX, headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 # ---- PDF versions of the aggregate reports (counts, averages and percentages only; no student is named) ---------------------
 
-async def _pdf(html: str, filename: str) -> Response:
+async def _pdf(html: str, filename: str, report: dict) -> Response:
     try:
-        content = await asyncio.to_thread(render_html_to_pdf, html, reports_pdf.FOOTER)
+        content = await asyncio.to_thread(render_html_to_pdf, html, reports_pdf.footer_for(report))
     except Exception as exc:                                       # Chromium missing, or the render failed
         raise HTTPException(status_code=503, detail="The PDF could not be created") from exc
     name = f"{filename}-{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.pdf"
@@ -202,7 +203,7 @@ async def reports_result_analysis_pdf(
     user, institute_id = await _admin(identity, db)
     report = await build_result_analysis(db, institute_id, programme, batch, semester)
     name = user.get("fullName") or "-"
-    return await _pdf(reports_pdf.result_analysis_html(report, name, name), "result-analysis")
+    return await _pdf(reports_pdf.result_analysis_html(report, name, name), "result-analysis", report)
 
 
 @router.get("/reports/data-check/pdf")
@@ -216,7 +217,7 @@ async def reports_data_check_pdf(
     user, institute_id = await _admin(identity, db)
     report = await build_data_check(db, institute_id, programme, batch, semester)
     name = user.get("fullName") or "-"
-    return await _pdf(reports_pdf.data_check_html(report, name, name), "data-check")
+    return await _pdf(reports_pdf.data_check_html(report, name, name), "data-check", report)
 
 
 @router.get("/reports/attainment/pdf")
@@ -230,4 +231,4 @@ async def reports_attainment_pdf(
     user, institute_id = await _admin(identity, db)
     report = await reports_attainment.build_attainment(db, institute_id, programme, batch, semester)
     name = user.get("fullName") or "-"
-    return await _pdf(reports_pdf.attainment_html(report, name, name), "co-po-attainment")
+    return await _pdf(reports_pdf.attainment_html(report, name, name), "co-po-attainment", report)
