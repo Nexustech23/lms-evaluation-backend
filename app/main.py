@@ -35,6 +35,7 @@ from app.api.routers import (
     profile,
     question_paper,
     relative_grading,
+    reports_by_view,
     reports_overview,
     roadmap,
     roles,
@@ -206,6 +207,7 @@ app.include_router(student_subjects.router)
 app.include_router(student_dashboard.router)
 app.include_router(student_results.router)
 app.include_router(reports_overview.router)
+app.include_router(reports_by_view.router)
 app.include_router(transcripts.router)
 app.include_router(client_diagnostics.router)
 

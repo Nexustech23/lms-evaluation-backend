@@ -3,6 +3,8 @@ from typing import Any, Dict
 from bson import ObjectId
 import re
 
+from app.models.obe_fields import optional_flag
+
 
 def generate_college_email(name: str, college_short_name: str) -> str:
     """rahul + niet -> rahul.niet@gmail.com"""
@@ -97,6 +99,9 @@ def update_student_document(data: Dict[str, Any]) -> Dict[str, Any]:
         else:
             update_fields[field] = value
 
+    if "is_completed" in data:
+        update_fields["is_completed"] = optional_flag(data["is_completed"], "is_completed")
+
     if data.get("name") and data.get("college_short_name"):
         update_fields["college_email"] = generate_college_email(
             name=data["name"], college_short_name=data["college_short_name"]
@@ -129,6 +134,8 @@ def serialize_student(doc: Dict[str, Any]) -> Dict[str, Any] | None:
         "contact_no": doc.get("contact_no"),
 
         "is_active": doc.get("is_active", True),
+        # None = not set; the By View reports then derive completion from the student's results.
+        "is_completed": doc.get("is_completed"),
 
         "created_at": doc.get("created_at"),
         "updated_at": doc.get("updated_at"),
