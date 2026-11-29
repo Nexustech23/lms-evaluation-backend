@@ -220,6 +220,25 @@ def _overview_findings(points: List[Dict[str, Any]], grades: List[Dict[str, Any]
     return {"pass_trend": trend, "grades": grade}
 
 
+def _headline(semester: Optional[int], tiles: Dict[str, Any], pending: int, support: Optional[int]) -> Dict[str, Any]:
+    """One plain sentence for the top of the hub, from a fixed template (no AI). Nothing is said about a group under 10 students."""
+    p = tiles["pass_percent"]
+    parts: List[str] = []
+    if p["value"] is not None:
+        parts.append(f"pass {p['value']:g}% ({p['passed']} of {p['of']} students)")
+    if support:
+        parts.append(f"{support} student{'s' if support != 1 else ''} need follow-up")
+    fixes = (tiles["data_checks"]["value"] or 0) + (pending or 0)
+    if fixes:
+        parts.append(f"{fixes} item{'s' if fixes != 1 else ''} to fix")
+    where = f"Semester {semester}: " if semester else ""
+    if not parts:
+        text = f"{where}no results to summarise yet." if where else "No results to summarise yet."
+    else:
+        text = where + ", ".join(parts) + "."
+    return {"text": text, "needs_action": bool(support or fixes), "all_clear": bool(p["value"] is not None and not support and not fixes)}
+
+
 def scope_text(ctx: Dict[str, Any]) -> str:
     """The scope in plain words, for the stamp."""
     programme = next((p.get("programme_name") for p in ctx["programmes"] if p["_id"] == ctx["programme_id"]), None)
@@ -313,7 +332,8 @@ async def build_overview(db, institute_id: ObjectId, programme: Optional[str] = 
     for number in sorted({r["semester_no"] for r in trend_records if isinstance(r.get("semester_no"), int)}):
         summary = _pass_summary([r for r in trend_records if r["semester_no"] == number])
         if summary["n"] >= SMALL_GROUP:
-            pass_trend.append({"semester": number, **summary, "state": group_state(summary["n"], summary["pass_pct"])})
+            pass_trend.append({"semester": number, **summary, "state": group_state(summary["n"], summary["pass_pct"]),
+                               "average_cgpa": _mean_cgpa([r for r in trend_records if r["semester_no"] == number])})
         elif summary["n"]:
             hidden_semesters.append(number)                      # a point from a tiny group is left off the line
 
@@ -349,6 +369,7 @@ async def build_overview(db, institute_id: ObjectId, programme: Optional[str] = 
     dates = [d for d in (r.get("updated_at") or r.get("created_at") for r in records) if isinstance(d, datetime)]
     as_of = data_as_of(records, ctx["answers"], subjects, exams)
     findings = _overview_findings(pass_trend, grade_distribution, total_grades, pass_hidden)
+    headline = _headline(semester, tiles, pending_answers, len(at_risk) if with_results and not results_hidden else None)
     return {
         "scope": scope_summary(ctx),
         "as_of": _iso(max(dates)) if dates else None,
@@ -359,7 +380,7 @@ async def build_overview(db, institute_id: ObjectId, programme: Optional[str] = 
         "rules": {"fail_grades": sorted(FAIL_GRADES), "pass_target_percent": PASS_TARGET_PERCENT,
                   "at_risk_failed_papers": AT_RISK_MIN_FAILED_PAPERS, "at_risk_min_cgpa": AT_RISK_MIN_CGPA,
                   "small_group": SMALL_GROUP, "pass_target_source": "default"},
-        "tiles": tiles, "findings": findings,
+        "tiles": tiles, "findings": findings, "headline": headline,
         "pass_trend": {"batch": (batch_by_id.get(trend_batch) or {}).get("batch_name") if trend_batch else None,
                        "points": pass_trend, "hidden_semesters": hidden_semesters},
         "grade_distribution": {"semester": semester, "items": grade_distribution, "total": total_grades},

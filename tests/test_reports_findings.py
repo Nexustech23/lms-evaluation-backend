@@ -67,3 +67,22 @@ def test_the_attainment_payload_carries_the_institutes_po_target_and_none_when_u
     from app.services import reports_scorecard as sc
     run(sc.set_target(db, INSTITUTE, {"_id": ra.ObjectId(), "fullName": "A"}, "po_attainment", 55))
     assert run(ra.build_attainment(db, INSTITUTE))["po_target"] == 55.0
+
+
+def test_the_hub_headline_names_pass_percent_follow_up_and_items_to_fix_in_one_sentence():
+    from tests.golden_reports import world
+    from tests.test_reports_overview import BATCH
+    out = run(ro.build_overview(world(), INSTITUTE, batch=str(BATCH), semester=2))["headline"]
+    assert out["text"].startswith("Semester 2: pass 80% (36 of 45 students), 5 students need follow-up, ")
+    assert out["text"].endswith("to fix.") and out["needs_action"] is True and out["all_clear"] is False
+
+
+def test_the_headline_is_quiet_about_a_hidden_group_and_says_when_there_is_nothing_to_summarise():
+    tiny = run(ro.build_overview(database(cohort(9, failing=3)), INSTITUTE))["headline"]
+    assert "%" not in tiny["text"] and "need follow-up" not in tiny["text"]
+    assert run(ro.build_overview(database(), INSTITUTE))["headline"]["text"] == "No results to summarise yet."
+
+
+def test_trend_points_carry_the_semesters_average_cgpa_for_the_tile_sparkline():
+    pts = run(ro.build_overview(database(cohort(12, 1, prefix="A") + cohort(12, 2, prefix="B")), INSTITUTE))["pass_trend"]["points"]
+    assert [p["average_cgpa"] for p in pts] == [8.0, 8.0]
