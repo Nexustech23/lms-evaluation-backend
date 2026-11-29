@@ -70,3 +70,17 @@ def test_a_mark_of_100_goes_in_the_top_bin_and_marks_outside_0_to_100_or_missing
     records += [rec("Y1", 1, [("Maths", "A", 99.5)], 9.0, batch=BATCH), rec("Y2", 1, [("Maths", "A", 100)], 9.0, batch=BATCH)]
     dist = analysis(database(records))["marks_distribution"]
     assert dist["total"] == 11 and dist["bins"][-1]["passed"] == 11                                # 100, 99.5 and 95 are all in 95-100
+
+
+def test_the_findings_name_the_subject_with_most_failures_and_where_the_marks_gather():
+    out = analysis(world(), batch=str(BATCH), semester=1)["findings"]
+    assert out["fail_count"] == "Physics has the most failures (12 of 48 students); 20 failing results across 2 of 2 subjects."
+    assert out["marks"] == "Most marks (38.8%) are between 80 and 85; 20 of 103 subject results have a failing grade."
+
+
+def test_no_failures_is_said_plainly_and_a_hidden_scope_has_no_chart_sentences():
+    ok = database([rec(f"S{i}", 1, [("Maths", "A", 80)], 8.0, batch=BATCH) for i in range(12)])
+    assert analysis(ok)["findings"]["fail_count"] == "No student failed any of the 1 subjects shown."
+    tiny = database([rec(f"S{i}", 1, [("Maths", "U", 20)], 4.0, batch=BATCH) for i in range(9)])
+    out = analysis(tiny)["findings"]
+    assert out["fail_count"] is None and out["marks"] is None

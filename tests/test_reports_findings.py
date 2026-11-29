@@ -40,7 +40,7 @@ def test_no_sentence_is_made_for_fewer_than_ten_students():
     findings = run(ro.build_overview(database(cohort(9, failing=3)), INSTITUTE))["findings"]
     assert findings["grades"] is None and findings["pass_trend"] is None
     out = run(rra.build_result_analysis(database(cohort(9, failing=3)), INSTITUTE))["findings"]
-    assert out == {"subject_pass": None, "cgpa": None}
+    assert out == {"subject_pass": None, "cgpa": None, "fail_count": None, "marks": None}
 
 
 def test_result_analysis_names_the_lowest_subject_and_the_biggest_cgpa_band():
