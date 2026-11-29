@@ -175,16 +175,32 @@ async def build_result_analysis(db, institute_id: ObjectId, programme: Optional[
     total_grades = sum(overall.values())
     order = sorted(overall, key=_grade_key)
     as_of = data_as_of(records)
-    findings = {"subject_pass": None, "cgpa": None}
+    findings = {"subject_pass": None, "cgpa": None, "fail_count": None, "marks": None}
     if not hidden and ranked:
         below = sum(1 for s in ranked if s["pass_pct"] < PASS_TARGET_PERCENT)
         findings["subject_pass"] = (f"{ranked[0]['name']} has the lowest pass % ({ranked[0]['pass_pct']:g}%, {ranked[0]['appeared']} "
                                     f"students); {below} of {len(ranked)} subjects are below the {PASS_TARGET_PERCENT:g}% mark.")
+    if not hidden and ranked:
+        visible = [s for s in ranked if s["appeared"] is not None]
+        failed_by = sorted(((s["appeared"] - s["passed"], s["name"], s["appeared"]) for s in visible), key=lambda x: (-x[0], x[1]))
+        total_failed = sum(f for f, _, _ in failed_by)
+        if failed_by and total_failed:
+            top = failed_by[0]
+            findings["fail_count"] = (f"{top[1]} has the most failures ({top[0]} of {top[2]} students); {total_failed} failing "
+                                      f"results across {sum(1 for f, _, _ in failed_by if f)} of {len(failed_by)} subjects.")
+        elif failed_by:
+            findings["fail_count"] = f"No student failed any of the {len(failed_by)} subjects shown."
     bands = _cgpa_distribution(graded) if not hidden else []
     if bands and sum(b["count"] for b in bands):
         top_band = max(bands, key=lambda b: b["count"])
         findings["cgpa"] = (f"Most students ({_percent(top_band['count'], sum(b['count'] for b in bands)):g}%) have a CGPA "
                             f"between {top_band['from']} and {top_band['to']}.")
+    marks = _marks_distribution(records) if not hidden else {"state": "suppressed", "total": None, "bins": []}
+    if marks["bins"]:
+        top = max(marks["bins"], key=lambda b: b["passed"] + b["failed"])
+        failing = sum(b["failed"] for b in marks["bins"])
+        findings["marks"] = (f"Most marks ({_percent(top['passed'] + top['failed'], marks['total']):g}%) are between {top['from']} and "
+                             f"{top['to']}; {failing} of {marks['total']} subject results have a failing grade.")
     previous_shown = before["n"] >= SMALL_GROUP and not hidden
     if hidden:                                               # nothing from a scope of fewer than 10 students is sent
         order, overall, total_grades, cgpas = [], {}, 0, []
@@ -220,8 +236,7 @@ async def build_result_analysis(db, institute_id: ObjectId, programme: Optional[
         },
         "cgpa_distribution": _cgpa_distribution(graded_for_cgpa),
         "heatmap": {"semesters": [], "rows": [], "truncated": False} if hidden else _heatmap(ctx["records"]),
-        "marks_distribution": ({"state": "suppressed", "total": None, "bins": []} if hidden
-                               else _marks_distribution(records)),
+        "marks_distribution": marks,
         "rules": {"fail_grades": sorted(FAIL_GRADES), "pass_target_percent": PASS_TARGET_PERCENT,
                   "at_risk_failed_papers": AT_RISK_MIN_FAILED_PAPERS, "at_risk_min_cgpa": AT_RISK_MIN_CGPA,
                   "small_group": SMALL_GROUP, "low_number": LOW_NUMBER},
