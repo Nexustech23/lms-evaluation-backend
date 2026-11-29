@@ -15,6 +15,7 @@ from app.services import reports_result_analysis as rra
 from tests.test_reports_overview import (
     ADMIN_USER, BATCH, INSTITUTE, OLD_BATCH, OTHER_INSTITUTE, OTHER_PROGRAMME_BATCH, database,
 )
+from tests.reports_fixtures import small_thresholds # noqa: F401  (autouse: tiny test worlds stay visible)
 
 
 def run(coro):
@@ -64,7 +65,7 @@ def test_each_subject_has_its_pass_percent_and_the_spread_of_its_marks_lowest_pa
     maths = next(r for r in rows if r["name"] == "Maths")
     assert (maths["appeared"], maths["passed"], maths["pass_pct"]) == (4, 3, 75.0)
     assert (maths["mean"], maths["median"], maths["highest"], maths["lowest"]) == (68.8, 78.5, 90.0, 28.0)
-    assert maths["small"] is True and "grades" not in maths                   # 4 students: a small group
+    assert maths["state"] == "normal" and "grades" not in maths               # real thresholds: tests/test_reports_privacy.py
 
 
 def test_a_subject_without_marks_still_counts_by_grade_and_shows_dashes_for_the_spread():
