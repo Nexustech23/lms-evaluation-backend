@@ -9,6 +9,7 @@
 # ============================================================
 
 from datetime import datetime, timezone
+import json
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from bson import ObjectId
@@ -25,7 +26,7 @@ from app.services.reports_privacy import stamp
 from app.services.reports_result_analysis import _text_cell, _write_table, scope_words
 
 ACCESS_LOG = "reportAccessLog"
-SEGMENTS = ("all", "backlog", "at-risk")
+SEGMENTS = ("all", "backlog", "at-risk", "everyone")
 LIST_LIMIT = 200                        # rows shown on screen; the counts cover every row
 EXPORT_LIMIT = 5000                     # rows in one Excel file
 SUBJECTS_SHOWN = 8                      # failed subjects listed per student before "and more"
@@ -52,7 +53,13 @@ async def _identify(db, institute_id: ObjectId, keys: Set[str], batch_of: Dict[s
     """Match transcript student ids to students. The enrollment number always matches; a roll number matches only for a
     student who is in the batch of that transcript, because roll numbers repeat between batches."""
     students = [s async for s in db["studentDetails"].find({"institute_id": institute_id}) if not s.get("is_deleted")]
-    by_enrollment = {_text(s.get("enrollment_no")): s for s in students if _text(s.get("enrollment_no"))}
+    by_enrollment = {}
+    for s in students:
+        for value in (s.get("enrollment_no"), s.get("_id"), s.get("user_id")):
+            if _text(value):
+                by_enrollment.setdefault(_text(value), []).append(s)
+    by_enrollment = {key: matches[0] for key, matches in by_enrollment.items()
+                     if len({str(s["_id"]) for s in matches}) == 1}
     found = {key: by_enrollment[key] for key in keys if key in by_enrollment}
     left = keys - set(found)
     if left:
@@ -69,20 +76,48 @@ async def _identify(db, institute_id: ObjectId, keys: Set[str], batch_of: Dict[s
             matches = [s for s in by_roll.get(key, []) if (s["_id"], batch_of.get(key)) in in_batch]
             if len(matches) == 1:
                 found[key] = matches[0]
-    return found
+    # Older imported rosters may only have the display name on their linked user.
+    user_ids = {s.get("user_id") for s in found.values() if not s.get("name") and s.get("user_id")}
+    users = {str(u["_id"]): u async for u in db["users"].find({"_id": {"$in": list(user_ids)}})
+             if not u.get("is_deleted")} if user_ids else {}
+    return {key: {**s, "name": s.get("name") or users.get(str(s.get("user_id")), {}).get("fullName")}
+            for key, s in found.items()}
+
+
+def failure_band(count):
+    return str(count) if count < 3 else "3-4" if count < 5 else "5+"
+
+
+def cgpa_band(value):
+    if value is None:
+        return "unknown"
+    return "below5" if value < 5 else "5-6" if value < 6 else "6-7" if value < 7 else "7-8" if value < 8 else "8+"
+
+
+def subject_key(batch_id, semester, subject):
+    # Include the offering: equal course names in different batches aren't pooled.
+    return json.dumps([str(batch_id or ""), semester, str(subject or "")], separators=(",", ":"))
 
 
 async def build_backlog(db, institute_id: ObjectId, programme: Optional[str] = None, batch: Optional[str] = None,
                         semester: Optional[int] = None, segment: str = "all",
-                        limit: Optional[int] = LIST_LIMIT) -> Dict[str, Any]:
+                        limit: Optional[int] = LIST_LIMIT, search: str = "", failed_band: str = "",
+                        gpa_band: str = "", course: str = "", page: int = 1) -> Dict[str, Any]:
     if segment not in SEGMENTS:
         raise HTTPException(status_code=400, detail="Invalid segment")
+    if failed_band not in ("", "0", "1", "2", "3-4", "5+") or gpa_band not in ("", "below5", "5-6", "6-7", "7-8", "8+", "unknown"):
+        raise HTTPException(status_code=400, detail="Invalid chart selection")
+    if not isinstance(page, int) or page < 1:
+        raise HTTPException(status_code=400, detail="Invalid page")
     ctx = await load_scope(db, institute_id, programme, batch, semester)
     batch_by_id, programme_name = ctx["batch_by_id"], ctx["programme_name"]
 
     # -- per student, across every semester in scope (the same figures the overview tiles use)
     per_student: Dict[str, Dict[str, Any]] = {}
-    for record in sorted(ctx["records"], key=lambda r: r.get("semester_no") or 0):
+    records = [r for r in ctx["records"] if ctx["semester"] is None or
+               (isinstance(r.get("semester_no"), int) and r["semester_no"] <= ctx["semester"])]
+    offerings = {}
+    for record in sorted(records, key=lambda r: r.get("semester_no") or 0):
         key = _text(record.get("student_id"))
         entry = per_student.setdefault(key, {"failed": 0, "subjects": [], "cgpa": None, "batch_id": None})
         entry["batch_id"] = record.get("batch_id")
@@ -91,8 +126,20 @@ async def build_backlog(db, institute_id: ObjectId, programme: Optional[str] = N
             entry["cgpa"] = cgpa                                    # the latest semester's cumulative CGPA wins
         entry["failed"] += _failed(record)
         for subject in record.get("subjects") or []:
+            if not isinstance(subject, dict):
+                continue
+            code = subject_key(record.get("batch_id"), record.get("semester_no"), subject.get("subject"))
+            grade = str(subject.get("grade") or "").strip().upper()
+            if grade and grade not in ("-", "NA", "N/A"):
+                offering = offerings.setdefault(code, {"key": code, "subject": subject.get("subject"),
+                    "semester": record.get("semester_no"), "batch": (batch_by_id.get(record.get("batch_id")) or {}).get("batch_name"),
+                    "assessed": set(), "failed": set()})
+                offering["assessed"].add(key)
+                if grade in FAIL_GRADES:
+                    offering["failed"].add(key)
             if isinstance(subject, dict) and str(subject.get("grade") or "").strip().upper() in FAIL_GRADES:
-                entry["subjects"].append({"semester": record.get("semester_no"), "subject": subject.get("subject")})
+                entry["subjects"].append({"semester": record.get("semester_no"), "subject": subject.get("subject"),
+                                          "grade": grade, "course_key": code, "clearance": "unverified"})
 
     for entry in per_student.values():
         entry["backlog"] = entry["failed"] >= 1
@@ -103,7 +150,8 @@ async def build_backlog(db, institute_id: ObjectId, programme: Optional[str] = N
 
     wanted = [k for k, e in per_student.items()
               if (segment == "all" and (e["backlog"] or e["at_risk"]))
-              or (segment == "backlog" and e["backlog"]) or (segment == "at-risk" and e["at_risk"])]
+              or (segment == "backlog" and e["backlog"]) or (segment == "at-risk" and e["at_risk"])
+              or segment == "everyone"]
 
     # -- the mandatory exams not cleared (only students who already have an answer row can be listed)
     subject_by_id = {s["_id"]: s for s in ctx["subjects"]}
@@ -141,19 +189,27 @@ async def build_backlog(db, institute_id: ObjectId, programme: Optional[str] = N
             reasons.append({"code": "low_cgpa", "value": e["cgpa"]})
         return {
             "student_id": key, "name": (student or {}).get("name"),
+            "roll_no": (student or {}).get("roll_no"), "enrollment_no": (student or {}).get("enrollment_no"),
             "programme": programme_name.get(batch_doc.get("programme_id")), "batch": batch_doc.get("batch_name"),
-            "failed": e["failed"], "subjects": e["subjects"][:SUBJECTS_SHOWN],
-            "more_subjects": max(len(e["subjects"]) - SUBJECTS_SHOWN, 0), "cgpa": e["cgpa"],
+            "failed": e["failed"], "subjects": e["subjects"],
+            "more_subjects": 0, "cgpa": e["cgpa"],
             "backlog": e["backlog"], "at_risk": e["at_risk"], "reasons": reasons,
         }
 
     rows = sorted((row(k) for k in wanted), key=lambda r: (-r["failed"], r["cgpa"] if r["cgpa"] is not None else 99,
                                                            _text(r["name"]), r["student_id"]))
+    query = search.strip().casefold()
+    rows = [r for r in rows if (not query or query in " ".join(_text(r.get(f)) for f in
+            ("name", "student_id", "roll_no", "enrollment_no")).casefold())
+            and (not failed_band or failure_band(r["failed"]) == failed_band)
+            and (not gpa_band or cgpa_band(r["cgpa"]) == gpa_band)
+            and (not course or any(s["course_key"] == course for s in r["subjects"]))]
     uncleared_rows = sorted(({**u, "name": u["name"] or (identified.get(u["student_id"]) or {}).get("name")}
                              for u in uncleared),
                             key=lambda r: (_text(r["exam"]), _text(r["name"]), r["student_id"]))
     cap = len(rows) if limit is None else limit
-    as_of = data_as_of(ctx["records"], ctx["answers"])
+    offset = (page - 1) * cap
+    as_of = data_as_of(records, ctx["answers"])
     return {
         "scope": scope_summary(ctx), "filters": scope_filters(ctx), "segment": segment,
         "generated_at": datetime.now(timezone.utc).isoformat(), "as_of": as_of,
@@ -167,7 +223,20 @@ async def build_backlog(db, institute_id: ObjectId, programme: Optional[str] = N
             "backlog_papers": sum(e["failed"] for e in per_student.values()),
             "at_risk_students": len(at_risk_students), "listed": len(rows), "not_cleared": len(uncleared_rows),
         },
-        "students": {"items": rows[:cap], "total": len(rows), "truncated": len(rows) > cap},
+        "selection": {"search": search, "failed_band": failed_band, "gpa_band": gpa_band, "course": course},
+        "charts": {
+            "failures": [{"key": k, "count": sum(failure_band(e["failed"]) == k for e in per_student.values())}
+                         for k in ("0", "1", "2", "3-4", "5+")],
+            "cgpa": [{"key": k, "count": sum(cgpa_band(e["cgpa"]) == k for e in per_student.values())}
+                     for k in ("below5", "5-6", "6-7", "7-8", "8+", "unknown")],
+            "subjects": sorted([{**{k: v for k, v in o.items() if k not in ("assessed", "failed")},
+                "assessed": len(o["assessed"]), "failed": len(o["failed"]),
+                "failure_percent": round(len(o["failed"]) / len(o["assessed"]) * 100, 2)}
+                for o in offerings.values() if o["failed"] and o["assessed"]],
+                key=lambda o: (-o["failure_percent"], _text(o["subject"])))[:5],
+        },
+        "students": {"items": rows[offset:offset+cap], "total": len(rows), "truncated": len(rows) > cap,
+                     "page": page, "page_size": cap},
         "not_cleared": {"items": uncleared_rows[:cap], "total": len(uncleared_rows), "truncated": len(uncleared_rows) > cap},
     }
 
@@ -191,12 +260,12 @@ def build_workbook(report: Dict[str, Any], institute_name: str, generated_by: st
     ws = book.active
     ws.title = "Students"
     _write_table(ws, ["Student", "Enrollment / roll no", "Programme", "Batch", f"Failed subjects ({label})", "Which subjects",
-                      "Latest CGPA", label, "At risk", "Reason"],
+                      "Latest CGPA", label, "At risk", "Reason", "Roll number", "Clearance status"],
                  [[s["name"], s["student_id"], s["programme"], s["batch"], s["failed"],
                    "; ".join(f"Sem {x['semester']} {x['subject']}" for x in s["subjects"])
                    + (f" and {s['more_subjects']} more" if s["more_subjects"] else ""),
                    s["cgpa"], "Yes" if s["backlog"] else "No", "Yes" if s["at_risk"] else "No",
-                   reasons_text(s["reasons"])] for s in report["students"]["items"]])
+                   reasons_text(s["reasons"]), s.get("roll_no"), "Not verified; repeat-attempt history unavailable"] for s in report["students"]["items"]])
 
     ws = book.create_sheet("Not cleared")
     reason_words = {"absent": "Absent", "malpractice": "Malpractice", "below_minimum": "Below the minimum"}
@@ -210,7 +279,7 @@ def build_workbook(report: Dict[str, Any], institute_name: str, generated_by: st
         ("Report", "Backlog and At-risk"),
         ("Institute", institute_name),
         ("Scope", scope_words(report)),
-        ("List shown", {"all": "Backlog or at risk", "backlog": label + " only", "at-risk": "At risk only"}[report["segment"]]),
+        ("List shown", {"all": "Backlog or at risk", "backlog": label + " only", "at-risk": "At risk only", "everyone": "All students with results"}[report["segment"]]),
         ("Students in the list", summary["listed"]),
         ("CONTAINS STUDENT NAMES", "Yes. Handle as confidential student data."),
         ("Data as of", report["as_of"] or "-"),
@@ -225,6 +294,7 @@ def build_workbook(report: Dict[str, Any], institute_name: str, generated_by: st
         ("Not cleared", "A mandatory exam where the student was absent, caught in malpractice, or below the minimum %. "
                         "Only students with a saved answer sheet can be listed."),
         ("Left out", "Results marked as needing regeneration."),
+        ("List filters", str(report.get("selection") or {})),
     ]
     ws = book.create_sheet("Report info")
     for r, (name, value) in enumerate(info, 1):
