@@ -13,7 +13,8 @@ from openpyxl import load_workbook
 from app.api.routers import reports_overview as router
 from app.services import reports_backlog as rb
 from app.services import reports_overview as ro
-from tests.test_reports_overview import ADMIN_USER, BATCH, INSTITUTE, OLD_BATCH, OTHER_INSTITUTE, database
+from tests.test_reports_overview import (ADMIN_USER, BATCH, INSTITUTE, OLD_BATCH, OTHER_INSTITUTE, OTHER_PROGRAMME, PROGRAMME,
+                                         database)
 from tests.test_reports_result_analysis import rec
 from tests.reports_fixtures import small_thresholds # noqa: F401  (autouse: tiny test worlds stay visible)
 
@@ -106,6 +107,30 @@ def test_an_unmatched_or_ambiguous_id_shows_no_name_but_still_the_id():
                   studentDetails=[a, b], StudentSubjectRelationModel=both)
     rows = {r["student_id"]: r for r in report(db)["students"]["items"]}
     assert rows["7"]["name"] is None and rows["99"]["name"] is None
+
+
+def test_a_unique_roll_number_in_the_same_programme_matches_when_the_batch_has_no_enrollment_records():
+    person = student("VIIT-006", "Asha", roll="ECE06", programme_id=PROGRAMME)
+    db = database([rec("ECE06", 1, [("M", "U", 10)], 6.0)], studentDetails=[person])      # no StudentSubjectRelationModel rows
+    row = report(db)["students"]["items"][0]
+    assert (row["name"], row["roll_no"], row["enrollment_no"]) == ("Asha", "ECE06", "VIIT-006")
+
+
+def test_the_programme_fallback_refuses_a_repeated_roll_number_another_programme_or_a_missing_programme():
+    twin_a = student("A1", "Twin A", roll="ECE07", programme_id=PROGRAMME)
+    twin_b = student("A2", "Twin B", roll="ECE07", programme_id=PROGRAMME)                 # two people share the roll number
+    other = student("B1", "Other", roll="ECE08", programme_id=OTHER_PROGRAMME)             # right roll number, wrong programme
+    unknown = student("C1", "Unknown", roll="ECE09")                                       # student has no programme at all
+    db = database([rec("ECE07", 1, [("M", "U", 10)], 6.0), rec("ECE08", 1, [("M", "U", 10)], 6.0),
+                   rec("ECE09", 1, [("M", "U", 10)], 6.0)], studentDetails=[twin_a, twin_b, other, unknown])
+    rows = {r["student_id"]: r for r in report(db)["students"]["items"]}
+    assert [rows[k]["name"] for k in ("ECE07", "ECE08", "ECE09")] == [None, None, None]
+
+
+def test_the_export_says_why_a_name_is_missing_without_leaving_the_cell_empty():
+    db = database([rec("99", 1, [("M", "U", 10)], 6.0)])
+    book = load_workbook(io.BytesIO(call("reports_backlog_at_risk_export", db).body))
+    assert book["Students"]["A2"].value == "Not linked to this batch" and book["Students"]["B2"].value == "99"
 
 
 def test_a_deleted_student_is_not_matched():
