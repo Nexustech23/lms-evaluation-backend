@@ -49,9 +49,12 @@ async def record_access(db, institute_id: ObjectId, user_id: str, action: str, r
         raise HTTPException(status_code=503, detail="The access log could not be written, so the list is not shown") from exc
 
 
-async def _identify(db, institute_id: ObjectId, keys: Set[str], batch_of: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """Match transcript student ids to students. The enrollment number always matches; a roll number matches only for a
-    student who is in the batch of that transcript, because roll numbers repeat between batches."""
+async def _identify(db, institute_id: ObjectId, keys: Set[str], batch_of: Dict[str, Any],
+                    batch_programme: Optional[Dict[Any, Any]] = None) -> Dict[str, Dict[str, Any]]:
+    """Match transcript student ids to students. The enrollment number always matches; a roll number matches a student who is
+    in the batch of that transcript, because roll numbers repeat between batches. When the batch has no enrollment records
+    (so batch membership cannot be checked), a roll number still matches if exactly ONE student in the institute has it and
+    that student is in the same programme as the batch. A repeated roll number, or another programme, never matches."""
     students = [s async for s in db["studentDetails"].find({"institute_id": institute_id}) if not s.get("is_deleted")]
     by_enrollment = {}
     for s in students:
@@ -75,6 +78,12 @@ async def _identify(db, institute_id: ObjectId, keys: Set[str], batch_of: Dict[s
         for key in left:
             matches = [s for s in by_roll.get(key, []) if (s["_id"], batch_of.get(key)) in in_batch]
             if len(matches) == 1:
+                found[key] = matches[0]
+        programme_of = batch_programme or {}
+        for key in left - set(found):
+            matches = by_roll.get(key, [])
+            programme = programme_of.get(batch_of.get(key))
+            if len(matches) == 1 and programme is not None and matches[0].get("programme_id") == programme:
                 found[key] = matches[0]
     # Older imported rosters may only have the display name on their linked user.
     user_ids = {s.get("user_id") for s in found.values() if not s.get("name") and s.get("user_id")}
@@ -177,7 +186,8 @@ async def build_backlog(db, institute_id: ObjectId, programme: Optional[str] = N
         })
 
     identified = await _identify(db, institute_id, set(wanted) | {r["student_id"] for r in uncleared},
-                                 {k: per_student[k]["batch_id"] for k in per_student})
+                                 {k: per_student[k]["batch_id"] for k in per_student},
+                                 {b_id: b.get("programme_id") for b_id, b in batch_by_id.items()})
 
     def row(key: str) -> Dict[str, Any]:
         e, student = per_student[key], identified.get(key)
@@ -261,7 +271,7 @@ def build_workbook(report: Dict[str, Any], institute_name: str, generated_by: st
     ws.title = "Students"
     _write_table(ws, ["Student", "Enrollment / roll no", "Programme", "Batch", f"Failed subjects ({label})", "Which subjects",
                       "Latest CGPA", label, "At risk", "Reason", "Roll number", "Clearance status"],
-                 [[s["name"], s["student_id"], s["programme"], s["batch"], s["failed"],
+                 [[s["name"] or "Not linked to this batch", s["student_id"], s["programme"], s["batch"], s["failed"],
                    "; ".join(f"Sem {x['semester']} {x['subject']}" for x in s["subjects"])
                    + (f" and {s['more_subjects']} more" if s["more_subjects"] else ""),
                    s["cgpa"], "Yes" if s["backlog"] else "No", "Yes" if s["at_risk"] else "No",
