@@ -60,7 +60,7 @@ def test_the_segment_chooses_who_is_listed_and_a_bad_segment_is_refused():
     assert [r["name"] for r in report(db, segment="backlog")["students"]["items"]] == ["Chitra", "Bina"]
     assert [r["name"] for r in report(db, segment="at-risk")["students"]["items"]] == ["Chitra", "Dev"]
     with pytest.raises(HTTPException) as error:
-        report(db, segment="everyone")
+        report(db, segment="invalid-segment")
     assert error.value.status_code == 400
 
 
@@ -193,10 +193,61 @@ def test_if_the_log_cannot_be_written_no_names_are_returned():
 def test_a_refused_request_leaves_no_log_entry():
     db = sample()
     with pytest.raises(HTTPException):
-        call("reports_backlog_at_risk", db, segment="everyone")
+        call("reports_backlog_at_risk", db, segment="invalid-segment")
     with pytest.raises(HTTPException):
         call("reports_backlog_at_risk", db, role=3)
     assert db[rb.ACCESS_LOG].docs == []
+
+
+def test_support_charts_cover_the_full_cohort_even_when_the_list_is_filtered():
+    out = report(sample(), segment="at-risk", search="Chitra")
+    assert [r["name"] for r in out["students"]["items"]] == ["Chitra"]
+    assert {r["key"]: r["count"] for r in out["charts"]["failures"]} == {"0": 2, "1": 1, "2": 1, "3-4": 0, "5+": 0}
+    assert sum(r["count"] for r in out["charts"]["cgpa"]) == 4
+    maths = next(r for r in out["charts"]["subjects"] if r["subject"] == "Maths")
+    assert (maths["failed"], maths["assessed"], maths["failure_percent"]) == (2, 4, 50)
+
+
+def test_support_pagination_and_server_filters_do_not_search_only_the_first_page():
+    db = sample()
+    assert report(db, segment="everyone")["students"]["total"] == 4
+    assert report(db, segment="everyone", search="Asha", limit=1)["students"]["items"][0]["student_id"] == "EN1"
+    first, second = report(db, limit=1), report(db, limit=1, page=2)
+    assert first["students"]["items"][0]["student_id"] != second["students"]["items"][0]["student_id"]
+    assert report(db, segment="everyone", failed_band="0")["students"]["total"] == 2
+    assert report(db, segment="everyone", gpa_band="below5")["students"]["items"][0]["name"] == "Dev"
+    course = report(db)["charts"]["subjects"][0]["key"]
+    assert report(db, segment="everyone", course=course)["students"]["total"] > 0
+
+
+def test_support_earlier_semester_excludes_future_failures_and_cgpa():
+    db = database([rec("EN1", 1, [("M", "A", 80)], 8), rec("EN1", 2, [("M", "U", 10)], 2)])
+    out = report(db, semester=1, segment="everyone")
+    assert out["students"]["items"][0]["cgpa"] == 8
+    assert out["summary"]["backlog_students"] == 0
+    assert out["charts"]["subjects"] == []
+
+
+def test_support_identity_has_both_name_and_roll_and_full_unverified_history():
+    person = student("EN1", "Asha", roll="R001")
+    db = database([rec("EN1", 1, [(str(i), "U", 20) for i in range(12)], 4)], studentDetails=[person])
+    row = report(db, search="R001")["students"]["items"][0]
+    assert (row["name"], row["roll_no"], row["enrollment_no"]) == ("Asha", "R001", "EN1")
+    assert len(row["subjects"]) == 12 and all(s["clearance"] == "unverified" for s in row["subjects"])
+    person["name"] = None
+    person["user_id"] = ObjectId()
+    db = database([rec("EN1", 1, [("M", "U", 20)], 4)], studentDetails=[person])
+    db["users"].docs.append({"_id": person["user_id"], "fullName": "Linked Asha"})
+    assert report(db)["students"]["items"][0]["name"] == "Linked Asha"
+
+
+def test_support_export_uses_the_same_filters_and_includes_roll_number():
+    db = sample()
+    response = call("reports_backlog_at_risk_export", db, segment="everyone", search="Bina")
+    book = load_workbook(io.BytesIO(response.body))
+    assert book["Students"].max_row == 2
+    assert book["Students"]["A2"].value == "Bina"
+    assert book["Students"]["K1"].value == "Roll number"
 
 
 @pytest.mark.parametrize("name", ["reports_backlog_at_risk", "reports_backlog_at_risk_export"])
