@@ -100,11 +100,16 @@ async def reports_backlog_at_risk(
     batch: Optional[str] = Query(None),
     semester: Optional[int] = Query(None, ge=1, le=20),
     segment: str = Query("all"),
+    search: str = "", failed_band: str = "", gpa_band: str = "", course: str = "",
+    page: int = 1, page_size: int = reports_backlog.LIST_LIMIT,
     identity: dict = Depends(get_current_identity),
     db: AsyncIOMotorDatabase = Depends(get_database),
 ):
     _, institute_id = await _admin(identity, db)
-    report = await reports_backlog.build_backlog(db, institute_id, programme, batch, semester, segment)
+    if not 1 <= page_size <= reports_backlog.LIST_LIMIT or len(search) > 150 or len(course) > 1000:
+        raise HTTPException(status_code=400, detail="Invalid list options")
+    report = await reports_backlog.build_backlog(db, institute_id, programme, batch, semester, segment,
+        limit=page_size, search=search, failed_band=failed_band, gpa_band=gpa_band, course=course, page=page)
     shown = len(report["students"]["items"]) + len(report["not_cleared"]["items"])
     await reports_backlog.record_access(db, institute_id, identity["user_id"], "view", "backlog-at-risk",
                                         report["scope"], segment, shown)
@@ -117,12 +122,15 @@ async def reports_backlog_at_risk_export(
     batch: Optional[str] = Query(None),
     semester: Optional[int] = Query(None, ge=1, le=20),
     segment: str = Query("all"),
+    search: str = "", failed_band: str = "", gpa_band: str = "", course: str = "",
     identity: dict = Depends(get_current_identity),
     db: AsyncIOMotorDatabase = Depends(get_database),
 ):
     user, institute_id = await _admin(identity, db)
     report = await reports_backlog.build_backlog(db, institute_id, programme, batch, semester, segment,
-                                                 limit=reports_backlog.EXPORT_LIMIT)
+        limit=reports_backlog.EXPORT_LIMIT, search=search, failed_band=failed_band, gpa_band=gpa_band, course=course)
+    if report["students"]["truncated"]:
+        raise HTTPException(status_code=400, detail="Export exceeds 5000 students. Narrow the report filters.")
     shown = len(report["students"]["items"]) + len(report["not_cleared"]["items"])
     await reports_backlog.record_access(db, institute_id, identity["user_id"], "export", "backlog-at-risk",
                                         report["scope"], segment, shown)
