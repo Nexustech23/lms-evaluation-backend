@@ -31,6 +31,7 @@ from app.api.deps import (
 from app.core.cache import bust_institute_hierarchy, cached_get
 from app.db.mongodb import get_database
 from app.models.batch import create_batch_document, delete_batch_cascade, serialize_batch
+from app.models.obe_fields import optional_label, year_range
 from app.models.department import create_department_document, serialize_department, update_department_document
 from app.models.programme import (
     create_programme_document,
@@ -764,6 +765,16 @@ async def delete_department(
 # BATCH
 # =====================================================
 
+def _check_course_types(data: Dict[str, Any]) -> None:
+    """Reject a bad course_type anywhere in a batch payload before anything is written."""
+    for semester in data.get("semesters") or []:
+        for subject in semester.get("subjects") or []:
+            try:
+                optional_label(subject.get("course_type"), "course_type")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/batches")
 async def create_batch(
     payload: CreateBatchRequest,
@@ -776,6 +787,7 @@ async def create_batch(
         raise HTTPException(status_code=code, detail=message)
 
     data = payload.model_dump()
+    _check_course_types(data)
     programme_id = data.get("programme_id")
     department_id = data.get("department_id")
 
@@ -824,6 +836,7 @@ async def create_batch(
                 "subject_code": subject.get("subject_code"),
                 "semester": semester_number,
                 "credits": subject.get("credits", 0),
+                "course_type": subject.get("course_type"),
             }
             if department_id:
                 subject_payload["department_id"] = department_id
@@ -861,6 +874,15 @@ async def update_batch(
         update_fields["batch_name"] = data["batch_name"]
     if "total_semesters" in data:
         update_fields["total_semesters"] = int(data["total_semesters"])
+    if "start_year" in data or "end_year" in data:
+        try:
+            # A one-sided edit is checked against the year already saved, so end can never fall before start.
+            start_year, end_year = year_range(data.get("start_year", batch.get("start_year")),
+                                              data.get("end_year", batch.get("end_year")))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        update_fields.update({k: v for k, v in (("start_year", start_year), ("end_year", end_year)) if k in data})
+    _check_course_types(data)
 
     await db["batchDetails"].update_one({"_id": ObjectId(batch_id)}, {"$set": update_fields})
 
@@ -883,6 +905,8 @@ async def update_batch(
                         "subject_name": subject.get("subject_name"),
                         "subject_code": subject.get("subject_code"),
                         "credits": int(subject.get("credits", 0)),
+                        **({"course_type": optional_label(subject["course_type"], "course_type")}
+                           if "course_type" in subject else {}),
                         "semester": semester_number,
                         "faculty_id": (
                             ObjectId(subject["faculty_id"])
@@ -904,6 +928,7 @@ async def update_batch(
                     "faculty_id": subject.get("faculty_id"),
                     "semester": semester_number,
                     "credits": subject.get("credits", 0),
+                    "course_type": subject.get("course_type"),
                 }
                 if batch.get("department_id"):
                     subject_payload["department_id"] = str(batch["department_id"])
@@ -1499,6 +1524,11 @@ async def update_subject(
     for field in ["subject_name", "subject_code", "teaching_periods", "credits"]:
         if field in data:
             update_fields[field] = data[field]
+    if "course_type" in data:
+        try:
+            update_fields["course_type"] = optional_label(data["course_type"], "course_type")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if "co_list" in data:
         update_fields["co"] = data["co_list"]
     if "co_po_matrix" in data:
