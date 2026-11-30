@@ -96,6 +96,7 @@ class Settings(BaseSettings):
     # its "Evaluate All" button fires one request per ungraded answer script at once
     RATE_LIMIT_AUTH_PER_MINUTE: int = 10              # per IP, on public unauthenticated endpoints
     RATE_LIMIT_BULK_UPDATE_PER_MINUTE: int = 10       # per user, on bulk-update uploads
+    RATE_LIMIT_REPORTS_BY_VIEW_PER_MINUTE: int = 30   # per user, on the OBE By View reports (heavy reads)
 
     # Bulk update of existing records from a file (app/services/bulk_update.py).
     BULK_UPDATE_MAX_ROWS: int = 2000                  # rows in one file

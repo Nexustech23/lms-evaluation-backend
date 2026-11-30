@@ -2,6 +2,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List
 from bson import ObjectId
 
+from app.models.obe_fields import year_range
+
 
 def validate_batch_data(data: Dict[str, Any]):
     if not data:
@@ -42,6 +44,7 @@ def create_batch_document(data: Dict[str, Any]) -> Dict[str, Any]:
             raise ValueError("semester_number is required")
         semester_numbers.append(int(semester_number))
 
+    start_year, end_year = year_range(data.get("start_year"), data.get("end_year"))
     now = datetime.now(timezone.utc)
 
     return {
@@ -51,6 +54,8 @@ def create_batch_document(data: Dict[str, Any]) -> Dict[str, Any]:
         "department_id": department_id,
 
         "batch_name": data.get("batch_name"),
+        "start_year": start_year,
+        "end_year": end_year,
         "total_semesters": int(data.get("total_semesters", 0)),
 
         "semesters": semester_numbers,
@@ -77,6 +82,12 @@ def update_batch_document(data: Dict[str, Any]) -> Dict[str, Any]:
                 )
             else:
                 update_fields[field] = data[field]
+
+    if "start_year" in data or "end_year" in data:
+        start_year, end_year = year_range(data.get("start_year"), data.get("end_year"))
+        for field, value in (("start_year", start_year), ("end_year", end_year)):
+            if field in data:
+                update_fields[field] = value
 
     return {"$set": update_fields}
 
@@ -125,6 +136,8 @@ def serialize_batch(doc: Dict[str, Any]) -> Dict[str, Any] | None:
         "department_id": str(doc.get("department_id")) if doc.get("department_id") else None,
 
         "batch_name": doc.get("batch_name"),
+        "start_year": doc.get("start_year"),
+        "end_year": doc.get("end_year"),
         "total_semesters": doc.get("total_semesters"),
 
         "semesters": doc.get("semesters", []),
