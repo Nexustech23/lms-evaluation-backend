@@ -134,3 +134,4 @@ mycareerguru_register_rate_limit = RateLimitByIP(settings.RATE_LIMIT_AUTH_PER_MI
 ai_rate_limit = RateLimitByUser(settings.RATE_LIMIT_AI_PER_MINUTE, "ai")
 bulk_grading_rate_limit = RateLimitByUser(settings.RATE_LIMIT_BULK_GRADING_PER_MINUTE, "bulk-grading")
 bulk_update_rate_limit = RateLimitByUser(settings.RATE_LIMIT_BULK_UPDATE_PER_MINUTE, "bulk-update")
+reports_by_view_rate_limit = RateLimitByUser(settings.RATE_LIMIT_REPORTS_BY_VIEW_PER_MINUTE, "reports-by-view")
