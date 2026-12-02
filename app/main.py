@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.middleware.gzip import GZipMiddleware
+from app.core.report_compression import ReportGZipMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from app.core.diagnostics import configure_logging, event, install_route_diagnostics, stage
@@ -37,6 +37,7 @@ from app.api.routers import (
     relative_grading,
     reports_by_view,
     reports_overview,
+    reports_exports,
     reports_packs,
     roadmap,
     roles,
@@ -58,6 +59,9 @@ from app.db.indexes import ensure_indexes
 from app.db.mongodb import close_mongo_connection, connect_to_mongo, get_database, ping_mongo
 from app.services.ai_usage import ensure_ai_usage_indexes
 from app.services.ai_usage_rollups import usage_reconciliation_loop
+from app.services.report_store import ensure_indexes as ensure_report_store_indexes
+from app.services.report_jobs import ensure_indexes as ensure_report_job_indexes
+from app.services.report_outbox import ensure_indexes as ensure_report_outbox_indexes
 
 logging.getLogger("pymongo").setLevel(logging.WARNING)
 
@@ -93,6 +97,9 @@ async def lifespan(app: FastAPI):
         await ping_mongo()
         await ensure_ai_usage_indexes(get_database())
         await ensure_indexes(get_database())
+        await ensure_report_store_indexes(get_database())
+        await ensure_report_job_indexes(get_database())
+        await ensure_report_outbox_indexes(get_database())
         connect_to_redis()
         await connect_to_queue()
     usage_reconciler = asyncio.create_task(usage_reconciliation_loop(get_database()))
@@ -130,7 +137,7 @@ app = FastAPI(title="LMS Evaluation API", lifespan=lifespan)
 # Compress large JSON responses (CO/PO matrices, transcript lists,
 # filter-data, result exports). Registered innermost so it compresses the
 # final body after every other middleware has run.
-app.add_middleware(GZipMiddleware, minimum_size=1024)
+app.add_middleware(ReportGZipMiddleware, minimum_size=1024)
 
 # Registered before CORSMiddleware so CORS ends up as the outer layer (FastAPI
 # wraps middleware in reverse registration order) — otherwise a 429 response
@@ -208,6 +215,7 @@ app.include_router(student_subjects.router)
 app.include_router(student_dashboard.router)
 app.include_router(student_results.router)
 app.include_router(reports_overview.router)
+app.include_router(reports_exports.router)
 app.include_router(reports_packs.router)
 app.include_router(reports_packs.public_router)
 app.include_router(reports_by_view.router)

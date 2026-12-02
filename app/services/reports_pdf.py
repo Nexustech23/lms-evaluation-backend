@@ -83,7 +83,7 @@ def cards(items: Iterable[Tuple[str, Any, Optional[str]]]) -> str:
         f'<div class="s">{e(sub) if sub else "&nbsp;"}</div></div>' for label, value, sub in items) + "</div>"
 
 
-def hbars(items: Sequence[Tuple[str, float, bool]], target: Optional[float] = None, width: int = 640) -> str:
+def hbars(items: Sequence[Tuple[str, float, bool]], target: Optional[float] = None, width: int = 640, value_column: bool = False) -> str:
     """Horizontal bars for percentages 0-100: (label, value, is_low). Labels and values are written out as text."""
     if not items:
         return ""
@@ -95,7 +95,8 @@ def hbars(items: Sequence[Tuple[str, float, bool]], target: Optional[float] = No
         y = 6 + i * row
         parts.append(f'<text x="{left - 6}" y="{y + 12}" font-size="10" text-anchor="end">{e(label)[:34]}</text>')
         parts.append(f'<rect x="{left}" y="{y + 2}" width="{max(value, 0) * scale:.1f}" height="13" fill="{RED if low else BLUE}"/>')
-        parts.append(f'<text x="{left + max(value, 0) * scale + 4:.1f}" y="{y + 12}" font-size="10">{value:g}%</text>')
+        value_x = width - 48 if value_column else left + max(value, 0) * scale + 4
+        parts.append(f'<text x="{value_x:.1f}" y="{y + 12}" font-size="10">{value:g}%</text>')
     if target is not None:
         x = left + target * scale
         parts.append(f'<line x1="{x:.1f}" y1="2" x2="{x:.1f}" y2="{height - 6}" stroke="{GREY}" stroke-dasharray="4 3"/>')
@@ -233,18 +234,32 @@ def data_check_html(report: Dict[str, Any], institute: str, generated_by: str) -
 def attainment_html(report: Dict[str, Any], institute: str, generated_by: str) -> str:
     counts, overall = report["counts"], report.get("overall") or {}
     words = {"ok": "Worked out", "no_matrix": "No CO-PO matrix", "no_data": "No answer sheets",
-             "pending_review": "Review pending", "no_targets": "No programme level bands"}
+             "pending_review": "Review pending", "no_targets": "No programme level bands",
+             "no_co_data": "No assessed CO marks", "no_po_weights": "No usable PO mapping weights", "calculation_error": "Calculation failed; retry required"}
     scope = scope_words(report, "All semesters")
     if report["too_many"]:
         body = (f"<p>This scope has {report['subjects_in_scope']} courses, more than the {report['limit']} that can be worked "
                 f"out at once. Choose a programme, a batch or a semester.</p>")
     else:
         co_line = f"{overall['co_attained']} of {overall['co_total']} course outcomes" if overall.get("co_total") else None
-        left = counts["no_data"] + counts["pending_review"] + counts["no_targets"]
-        body = cards([("Courses in scope", counts["in_scope"], None),
-                      ("Courses worked out", counts["computed"] if counts["in_scope"] else None, f"of {counts['in_scope']}"),
-                      ("Course outcomes attained", _num(round(overall["co_attained"] / overall["co_total"] * 100), "%") if overall.get("co_total") else None, co_line),
-                      ("Courses left out", left if counts["in_scope"] else None, None)])
+        left = counts["in_scope"] - counts["computed"]
+        body = cards([("Courses assessed", f"{counts['computed']} / {counts['in_scope']}", f"{counts['with_po']} with PO results"),
+                      ("CO targets met", _num(round(overall["co_attained"] / overall["co_total"] * 100, 2), "%") if overall.get("co_total") else None, co_line),
+                      ("PO targets met", f"{counts['po_met']} / {counts['po_total']}" if counts.get('po_total') and counts.get('po_met') is not None else None,
+                       f"Target {report['po_target']:g}%" if report.get('po_target') is not None else "Target not set"),
+                      ("Courses needing attention", counts.get('attention'), f"{left} without CO results")])
+        body += f"<p class='note'>Coverage: CO results for {counts['computed']}/{counts['in_scope']} courses; PO results for {counts['with_po']}/{counts['in_scope']}. Missing results are excluded, never counted as zero.</p>"
+        body += "<h2>CO targets met by programme</h2>" + hbars([
+            (str(g['name'] or '-'), round(g['co_attained']/g['co_total']*100, 2),
+             report.get('co_percent_target') is not None and g['co_attained']/g['co_total']*100 < report['co_percent_target'])
+            for g in report['programmes'] if g['co_total']], target=report.get('co_percent_target'), value_column=True)
+        body += "<p class='note'>Share of assessed COs meeting their own course targets. Raw attainment levels are not averaged across programmes. " + (f"Institute share target: {report['co_percent_target']:g}%." if report.get('co_percent_target') is not None else "Institute share target not set.") + "</p>"
+        for group in report['programmes']:
+            if group['po']:
+                body += f"<h2>PO attainment - {e(group['name'])}</h2>"
+                body += hbars([(code, value['percent'], report.get('po_target') is not None and value['percent'] < report['po_target'])
+                               for code, value in group['po'].items()], target=report.get('po_target'), value_column=True)
+                body += f"<p class='note'>PO target: {e(str(report['po_target'])+'%' if report.get('po_target') is not None else 'not set')}. Mapping-weighted values within this programme.</p>"
         po_cols = report["po_codes"]
         for key, heading, first in (("programmes", "By programme", "Programme"), ("batches", "By batch", "Batch")):
             if report[key]:
@@ -259,11 +274,17 @@ def attainment_html(report: Dict[str, Any], institute: str, generated_by: str) -
                 [[c["name"], c["code"], c["programme"], c["batch"], c["semester"], words.get(c["status"], c["status"]),
                   "; ".join(f"{x['code']} {x['score']:g}/{x['target']:g} {'attained' if x['attained'] else 'not attained'}" for x in c["co"]) or None]
                  for c in report["subjects"]])
-    return document("CO / PO Attainment", institute, scope, _stamp(report), generated_by, body, [
+    result = document("CO / PO Attainment", institute, scope, _stamp(report), generated_by, body, [
         "CO scores are worked out the same way as the per-course Excel report: each exam's level comes from the share of students at or above the threshold (level bands set on the programme), weighted by the exam weight, with the course-exit (indirect) part added by weight. A CO is attained when its final score reaches the CO target.",
         "PO % = the CO-PO weights of the attained COs / all the CO-PO weights for that PO x 100. The level is the PO % on a scale of 0 to 3 (our own scale; NBA does not define one). A programme's or batch's PO % adds the attained weights of all its courses and divides by the total of their weights, so a course with more weight counts for more.",
         "Absent and malpractice students are left out. A course with no answer sheets, a pending review, or no programme level bands is listed with its reason and left out of the roll-ups, never counted as zero.",
-        "The app stores no PO target, so PO values are shown without one."], report.get("stamp"))
+        (f"The institute's PO target is {report['po_target']:g}%." if report.get('po_target') is not None else "The institute has no PO target set, so no target is assumed."),
+        "PO codes are programme-specific. Compare them within their programme, not as interchangeable outcomes across programmes.",
+        f"Snapshot: {report.get('report_id') or 'live calculation'}. Calculations read saved records over a period; they are not a transactional database snapshot."], report.get("stamp"))
+    # Keep a short report's final privacy note from spilling onto an otherwise
+    # empty second page. Table contents and calculation definitions are intact.
+    result = result.replace('</style>', 'h2 { margin-top: 14px; }</style>')
+    return result.replace('#1d4ed8', '#253b4f').replace('#eef2ff', '#fff1df').replace('#dc2626', '#df7e31')
 
 
 # ---- Committee scorecard (one A4 page) -----------------------------------------------------------------------------------------

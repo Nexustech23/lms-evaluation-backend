@@ -20,8 +20,8 @@ from app.services.reports_privacy import stamp
 LIST_LIMIT = 200                        # rows returned per list; the count always covers every row
 
 
-def _section(items: List[Dict[str, Any]]) -> Dict[str, Any]:
-    return {"items": items[:LIST_LIMIT], "total": len(items), "truncated": len(items) > LIST_LIMIT}
+def _section(items: List[Dict[str, Any]], limit=LIST_LIMIT) -> Dict[str, Any]:
+    return {"items": items if limit is None else items[:limit], "total": len(items), "truncated": limit is not None and len(items) > limit}
 
 
 def _text(value: Any) -> str:
@@ -29,7 +29,7 @@ def _text(value: Any) -> str:
 
 
 async def build_data_check(db, institute_id: ObjectId, programme: Optional[str] = None, batch: Optional[str] = None,
-                           semester: Optional[int] = None) -> Dict[str, Any]:
+                           semester: Optional[int] = None, limit=LIST_LIMIT) -> Dict[str, Any]:
     ctx = await load_scope(db, institute_id, programme, batch, semester)
     batch_by_id, programme_name = ctx["batch_by_id"], ctx["programme_name"]
     subjects, exams, answers = ctx["subjects"], ctx["exams"], ctx["answers"]
@@ -98,8 +98,8 @@ async def build_data_check(db, institute_id: ObjectId, programme: Optional[str] 
             "stale": {"count": stale_total},
             "problems": problems if checks_ran else None,           # the same number as the overview's Data checks tile
         },
-        "courses": _section(courses),
-        "exams": _section(exam_rows),
-        "evaluation": _section(evaluation_rows),
-        "stale": _section(stale_rows),
+        "courses": _section(courses, limit),
+        "exams": _section(exam_rows, limit),
+        "evaluation": _section(evaluation_rows, limit),
+        "stale": _section(stale_rows, limit),
     }

@@ -49,4 +49,5 @@ def close_mongo_connection() -> None:
 def get_database() -> AsyncIOMotorDatabase:
     if _db is None:
         raise RuntimeError("Mongo client not initialized — call connect_to_mongo() first")
-    return _db
+    from app.db.reporting import Database
+    return Database(_db) if isinstance(_db, AsyncIOMotorDatabase) else _db

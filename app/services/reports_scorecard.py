@@ -178,6 +178,11 @@ async def build_scorecard(db, institute_id: ObjectId, programme: Optional[str] =
     resolved = overview["scope"]["semester"]
     attainment = await reports_attainment.build_attainment(db, institute_id, programme, batch, resolved)
     targets = await get_targets(db, institute_id)
+    return compose_scorecard(overview, attainment, targets)
+
+
+def compose_scorecard(overview, attainment, targets):
+    """Compose the same measures from already calculated, revision-matched inputs."""
     tiles, coverage = overview["tiles"], overview["coverage"]
     backlog_word = overview["labels"]["backlog"]
     by = {k["key"]: k for k in KPIS}
