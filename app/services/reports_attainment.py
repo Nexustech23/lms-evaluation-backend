@@ -14,6 +14,8 @@
 # ============================================================
 
 import asyncio
+import logging
+import math
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -26,7 +28,8 @@ from app.services.reports_overview import institute_name_of, load_scope, scope_f
 from app.services.reports_privacy import stamp
 from app.services.reports_result_analysis import _text_cell, _write_table, scope_words
 
-MAX_SUBJECTS = 40                       # courses worked out per request; more than this asks the admin to narrow the scope
+MAX_SUBJECTS = 40                       # bounded batch size, not a limit on the report scope
+CONCURRENT_COURSES = 4
 PO_LEVEL_SCALE = 3                      # the Excel report's PO level is the PO % on a scale of 0 to 3
 
 
@@ -34,7 +37,8 @@ def _number(value: Any) -> Optional[float]:
     if isinstance(value, bool):
         return None
     try:
-        return float(value)
+        number = float(value)
+        return number if math.isfinite(number) else None
     except (TypeError, ValueError):
         return None
 
@@ -78,7 +82,7 @@ def po_attainment(all_cos: List[str], scores: Dict[str, float], co_target: float
         total = attained = 0.0
         for co in all_cos:
             weight = _number(((matrix.get(co) or {}).get(po)))
-            if weight is None:
+            if weight is None or weight <= 0:
                 continue
             total += weight
             if (scores.get(co) or 0) >= co_target:
@@ -111,11 +115,15 @@ async def subject_attainment(db, subject: Dict[str, Any]) -> Dict[str, Any]:
     course = {"course": subject.get("subject_name") or "", "course_code": subject.get("subject_code") or "",
               "semester": subject.get("semester") or "", "co_descriptions": {}, "branch": "", "faculty_display": ""}
     all_cos, scores = await asyncio.to_thread(final_co_scores, exams, targets, co_target, matrix, course)
+    if not all_cos:
+        return {**row, "status": "no_co_data"}
     row["co"] = [{"code": co, "score": round(scores.get(co) or 0, 2), "target": co_target,
                   "attained": (scores.get(co) or 0) >= co_target} for co in all_cos]
     if not matrix:
         return {**row, "status": "no_matrix"}
     row["po"] = po_attainment(all_cos, scores, co_target, matrix)
+    if not row["po"]:
+        row["status"] = "no_po_weights"
     return row
 
 
@@ -161,10 +169,9 @@ def _po_finding(overall: Dict[str, Any], po_codes: List[str], target: Optional[f
             f"{values[worst]:g}% ({target - values[worst]:.1f} points below).")
 
 
-async def build_attainment(db, institute_id: ObjectId, programme: Optional[str] = None, batch: Optional[str] = None,
-                           semester: Optional[int] = None) -> Dict[str, Any]:
-    ctx = await load_scope(db, institute_id, programme, batch, semester, with_exams=False)
-    batch_by_id, programme_name = ctx["batch_by_id"], ctx["programme_name"]
+async def prepare_attainment(db, institute_id, programme=None, batch=None, semester=None, lightweight=False):
+    ctx = await load_scope(db, institute_id, programme, batch, semester,
+                           with_exams=False, transcript_metadata_only=lightweight)
     # The report follows the semester only when the admin chose one; it does not default to the latest.
     subjects = [s for s in ctx["subjects"] if semester is None or s.get("semester") == semester]
     created = datetime.now(timezone.utc).isoformat()
@@ -176,15 +183,45 @@ async def build_attainment(db, institute_id: ObjectId, programme: Optional[str] 
                        note="Worked out live from the answer sheets when this report was created."),
         "limit": MAX_SUBJECTS, "subjects_in_scope": len(subjects),
     }
-    if len(subjects) > MAX_SUBJECTS:
-        return {**base, "too_many": True, "counts": {}, "po_codes": [], "programmes": [], "batches": [], "subjects": []}
+    return ctx, subjects, base
 
-    rows = sorted([await subject_attainment(db, s) for s in subjects],
+
+async def course_batches(db, subjects):
+    """Bound both DB work and workbook threads. Cancellation cancels outstanding awaiters."""
+    semaphore = asyncio.Semaphore(CONCURRENT_COURSES)
+
+    async def one(subject):
+        async with semaphore:
+            try:
+                return await subject_attainment(db, subject)
+            except Exception:
+                logging.exception("Attainment course calculation failed: %s", subject["_id"])
+                return {"id": str(subject["_id"]), "name": subject.get("subject_name"),
+                    "code": subject.get("subject_code"), "programme_id": subject.get("programme_id"),
+                    "batch_id": subject.get("batch_id"), "semester": subject.get("semester"),
+                    "status": "calculation_error", "co": [], "po": {}}
+
+    for start in range(0, len(subjects), MAX_SUBJECTS):
+        # A batch has at most four active course calculations.
+        tasks = [asyncio.create_task(one(subject)) for subject in subjects[start:start + MAX_SUBJECTS]]
+        try:
+            for task in asyncio.as_completed(tasks):
+                yield await task
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def assemble_attainment(db, institute_id, ctx, base, course_rows):
+    batch_by_id, programme_name = ctx["batch_by_id"], ctx["programme_name"]
+    rows = sorted(course_rows,
                   key=lambda r: (str(programme_name.get(r["programme_id"]) or ""), r["semester"] or 0, str(r["name"] or "")))
-    usable = [r for r in rows if r["status"] in ("ok", "no_matrix")]
-    po_rows = [r for r in rows if r["status"] == "ok"]
+    usable = [r for r in rows if r["status"] in ("ok", "no_matrix", "no_po_weights")]
+    po_rows = [r for r in rows if r["po"]]
     counts = {"in_scope": len(rows), "computed": len(usable), "with_po": len(po_rows)}
-    for status in ("no_data", "pending_review", "no_matrix", "no_targets"):
+    for status in ("no_data", "pending_review", "no_matrix", "no_targets", "no_co_data", "no_po_weights", "calculation_error"):
         counts[status] = sum(1 for r in rows if r["status"] == status)
 
     def group(key: str, names) -> List[Dict[str, Any]]:
@@ -201,14 +238,30 @@ async def build_attainment(db, institute_id: ObjectId, programme: Optional[str] 
     po_codes = sorted({po for r in po_rows for po in r["po"]}, key=co_excel._po_sort_key)
     overall = _roll_up(usable)
     po_target = (targets.get("po_attainment") or {}).get("value")
+    co_percent_target = (targets.get("co_attainment") or {}).get("value")
+    programme_pos = [v for g in programmes for v in g["po"].values()]
+    counts["attention"] = sum(r["status"] != "ok" or any(not c["attained"] for c in r["co"])
+        or (po_target is not None and any(v["percent"] < po_target for v in r["po"].values())) for r in rows)
+    counts["po_total"] = len(programme_pos)
+    counts["po_met"] = sum(v["percent"] >= po_target for v in programme_pos) if po_target is not None else None
     return {
         **base, "too_many": False, "counts": counts, "po_codes": po_codes, "programmes": programmes, "batches": batches,
-        "overall": overall, "po_target": po_target, "findings": {"po": _po_finding(overall, po_codes, po_target)},
+        "overall": overall, "po_target": po_target, "co_percent_target": co_percent_target,
+        "processing": {"state": "complete", "processed": len(rows), "total": len(rows)},
+        "findings": {"po": _po_finding(overall, po_codes, po_target)},
         "subjects": [{"id": r["id"], "name": r["name"], "code": r["code"], "status": r["status"], "semester": r["semester"],
+                      "programme_id": str(r["programme_id"]) if r["programme_id"] else None,
                       "programme": programme_name.get(r["programme_id"]),
                       "batch": (batch_by_id.get(r["batch_id"]) or {}).get("batch_name"), "co": r["co"], "po": r["po"]}
                      for r in rows],
     }
+
+
+async def build_attainment(db, institute_id: ObjectId, programme: Optional[str] = None, batch: Optional[str] = None,
+                           semester: Optional[int] = None) -> Dict[str, Any]:
+    ctx, subjects, base = await prepare_attainment(db, institute_id, programme, batch, semester)
+    rows = [row async for row in course_batches(db, subjects)]
+    return await assemble_attainment(db, institute_id, ctx, base, rows)
 
 
 def build_workbook(report: Dict[str, Any], institute_name: str, generated_by: str) -> bytes:
@@ -228,7 +281,8 @@ def build_workbook(report: Dict[str, Any], institute_name: str, generated_by: st
 
     ws = book.create_sheet("Courses")
     words = {"ok": "Worked out", "no_matrix": "No CO-PO matrix", "no_data": "No answer sheets",
-             "pending_review": "Review pending", "no_targets": "No programme level bands"}
+             "pending_review": "Review pending", "no_targets": "No programme level bands",
+             "no_co_data": "No assessed CO marks", "no_po_weights": "No usable PO mapping weights", "calculation_error": "Calculation failed; retry required"}
     _write_table(ws, ["Course", "Code", "Programme", "Batch", "Semester", "Status", "COs (score / target)", *[f"{po} %" for po in po_codes]],
                  [[s["name"], s["code"], s["programme"], s["batch"], s["semester"], words.get(s["status"], s["status"]),
                    "; ".join(f"{c['code']} {c['score']}/{c['target']} {'attained' if c['attained'] else 'not attained'}" for c in s["co"]),
@@ -254,7 +308,13 @@ def build_workbook(report: Dict[str, Any], institute_name: str, generated_by: st
                           "with more weight counts for more."),
         ("Left out", "Absent and malpractice students; courses with no answer sheets, a pending review, no CO-PO matrix "
                      "(for PO) or no programme level bands. Courses left out are listed, never counted as zero."),
-        ("Limits", "No PO target is stored in the app, so PO values are shown without a target. No student is named."),
+        ("PO target", report.get("po_target") if report.get("po_target") is not None else "Not set"),
+        ("Coverage", f"CO: {counts.get('computed', 0)} courses; PO: {counts.get('with_po', 0)} courses; scope: {counts.get('in_scope', 0)} courses. Missing results are excluded, never zero."),
+        ("Snapshot", report.get("report_id") or "Live calculation"),
+        ("CO targets met", f"{report['overall']['co_attained']} of {report['overall']['co_total']}" if report['overall']['co_total'] else "Not available"),
+        ("PO targets met", f"{counts['po_met']} of {counts['po_total']} programme-PO pairs" if counts.get('po_total') and counts.get('po_met') is not None else "Target not set or no assessed PO results"),
+        ("Courses needing attention", counts.get('attention')),
+        ("Limits", "No PO target is assumed. PO codes are programme-specific; compare them within their programme. No student is named."),
     ]
     ws = book.create_sheet("Report info")
     for r, (name, value) in enumerate(info, 1):
@@ -262,6 +322,27 @@ def build_workbook(report: Dict[str, Any], institute_name: str, generated_by: st
         _text_cell(ws, r, 2, value)
     ws.column_dimensions["A"].width = 24
     ws.column_dimensions["B"].width = 100
+    ws = book.create_sheet("CO details")
+    _write_table(ws, ["Course", "Code", "Programme", "CO", "Score", "Target", "Target met"],
+        [[s["name"], s["code"], s["programme"], co["code"], co["score"], co["target"], "Yes" if co["attained"] else "No"]
+         for s in report["subjects"] for co in s["co"]])
+    ws = book.create_sheet("PO weights")
+    _write_table(ws, ["Course", "Programme", "PO", "Attained mapping weight", "Total mapping weight", "Attainment %", "PO target %"],
+        [[s["name"], s["programme"], code, value["attained_weight"], value["total_weight"], value["percent"], report.get("po_target")]
+         for s in report["subjects"] for code, value in s["po"].items()])
+    ws = book.create_sheet("Summary")
+    _write_table(ws, ["Programme", "CO targets met %", "Institute CO share target %"],
+        [[g["name"], round(g["co_attained"] / g["co_total"] * 100, 2) if g["co_total"] else None, report.get("co_percent_target")]
+         for g in report["programmes"]])
+    if report["programmes"]:
+        from openpyxl.chart import BarChart, Reference
+        chart = BarChart()
+        chart.title = "CO targets met by programme"
+        chart.y_axis.title = "CO targets met (%)"
+        chart.y_axis.scaling.min, chart.y_axis.scaling.max = 0, 100
+        chart.add_data(Reference(ws, min_col=2, max_col=3 if report.get("co_percent_target") is not None else 2, min_row=1, max_row=ws.max_row), titles_from_data=True)
+        chart.set_categories(Reference(ws, min_col=1, min_row=2, max_row=ws.max_row))
+        ws.add_chart(chart, "E2")
     buffer = io.BytesIO()
     book.save(buffer)
     return buffer.getvalue()

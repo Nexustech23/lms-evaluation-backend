@@ -119,7 +119,8 @@ def _mean_cgpa(records: List[Dict[str, Any]]) -> Optional[float]:
 # ---- the overview ------------------------------------------------------------------------------------------------------
 
 async def load_scope(db, institute_id: ObjectId, programme: Optional[str] = None, batch: Optional[str] = None,
-                     semester: Optional[int] = None, with_exams: bool = True) -> Dict[str, Any]:
+                     semester: Optional[int] = None, with_exams: bool = True,
+                     transcript_metadata_only: bool = False) -> Dict[str, Any]:
     """Everything every Reports page needs for one scope: the institute's programmes and batches, the transcripts,
     courses, exams and answer sheets inside the scope, and the semester that is in force. College institutes only."""
     institute = await db["instituteDetails"].find_one({"_id": institute_id})
@@ -146,7 +147,12 @@ async def load_scope(db, institute_id: ObjectId, programme: Optional[str] = None
     scoped_batch_ids: Optional[Set[Any]] = set(_ids(scoped_batches)) if (programme_id or batch_id) else None
 
     # -- transcripts in scope (results that need regenerating are left out)
-    every_record = [r async for r in db[TRANSCRIPT_COLLECTION].find({"institute_id": institute_id})
+    transcript_query = {"institute_id": institute_id}
+    projection = None
+    if transcript_metadata_only:
+        if scoped_batch_ids is not None: transcript_query['batch_id'] = {'$in': list(scoped_batch_ids)}
+        projection = {'_id': 1, 'student_id': 1, 'batch_id': 1, 'semester_no': 1, 'is_stale': 1}
+    every_record = [r async for r in db[TRANSCRIPT_COLLECTION].find(transcript_query, projection)
                     if scoped_batch_ids is None or r.get("batch_id") in scoped_batch_ids]
     records = [r for r in every_record if not r.get("is_stale")]
     stale_results = len({(r.get("student_id"), r.get("semester_no")) for r in every_record if r.get("is_stale")})
@@ -159,7 +165,11 @@ async def load_scope(db, institute_id: ObjectId, programme: Optional[str] = None
     previous_records = [r for r in records if semester is not None and r.get("semester_no") == semester - 1]
 
     # -- courses, exams, answer sheets
-    subjects = [s async for s in db["subjectDetails"].find({"institute_id": institute_id}) if not s.get("is_deleted")
+    subject_query = {'institute_id': institute_id}
+    if transcript_metadata_only:
+        if programme_id: subject_query['programme_id'] = programme_id
+        if batch_id: subject_query['batch_id'] = batch_id
+    subjects = [s async for s in db["subjectDetails"].find(subject_query) if not s.get("is_deleted")
                 and (not programme_id or s.get("programme_id") == programme_id)
                 and (not batch_id or s.get("batch_id") == batch_id)]
     subject_ids = _ids(subjects)

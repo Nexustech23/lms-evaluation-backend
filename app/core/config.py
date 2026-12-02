@@ -185,6 +185,10 @@ class Settings(BaseSettings):
     # Dockerfile via WEB_CONCURRENCY, not here.
     THREAD_POOL_WORKERS: int = 24
     MONGO_MAX_POOL_SIZE: int = 50
+    # Staged rollout: enable only after the deferred report fact equivalence checks.
+    REPORT_COURSE_FACTS_ENABLED: bool = False
+    REPORT_VIEWS_ENABLED: bool = False
+    REPORT_EXPORTS_ENABLED: bool = False
 
     # Task queue (Phase 2 — see app/core/queue.py + app/worker.py). The AI /
     # PDF / transcript jobs can run in a separate `worker` container or
