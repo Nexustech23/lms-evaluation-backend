@@ -238,7 +238,7 @@ async def export_view(view: str, format: str = Query("csv", pattern="^(csv|pdf)$
     if format == "pdf":
         who = user.get("fullName") or "-"
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
-        return await _pdf(obe_exports.to_html(export, institute.get("institute_name") or "-", who, stamp), f"by-view-{view}")
+        return await _pdf(obe_exports.to_html(export, institute.get("institute_name") or "-", who, stamp), f"by-view-{view}", body)
     name = f"by-view-{view}-{datetime.now(timezone.utc).strftime('%Y-%m-%d')}"
     return Response(content=obe_exports.to_csv(export), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="{name}.csv"'})
