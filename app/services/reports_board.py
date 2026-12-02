@@ -76,7 +76,7 @@ def _course_name(exam: Dict[str, Any], subject_by_id: Dict[Any, Dict[str, Any]])
 
 
 async def build_board(db, institute_id: ObjectId, programme: Optional[str] = None, batch: Optional[str] = None,
-                      semester: Optional[int] = None) -> Dict[str, Any]:
+                      semester: Optional[int] = None, limit=COURSE_LIMIT) -> Dict[str, Any]:
     ctx = await load_scope(db, institute_id, programme, batch, semester)
     now = datetime.now(timezone.utc)
     exams, answers, subjects = ctx["exams"], ctx["answers"], ctx["subjects"]
@@ -132,7 +132,7 @@ async def build_board(db, institute_id: ObjectId, programme: Optional[str] = Non
         "stamp": stamp("Evaluation Board", scope_text(ctx), as_of, institute_name_of(ctx["institute"]),
                        note="Ageing is approximate: a re-grade resets the evaluated time."),
         "total": total, "open": open_total, "headline": headline, "stages": stages,
-        "courses": {"items": courses[:COURSE_LIMIT], "total": len(courses), "truncated": len(courses) > COURSE_LIMIT},
+        "courses": {"items": courses if limit is None else courses[:limit], "total": len(courses), "truncated": limit is not None and len(courses) > limit},
         "rules": {"buckets": [b[0] for b in BUCKETS], "limits_are_provisional": True,
                   "note": "No student is named and no faculty member is ranked. Owners are roles, not people."},
     }

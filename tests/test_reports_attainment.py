@@ -176,11 +176,12 @@ def test_the_scope_narrows_the_courses_and_an_explicit_semester_is_followed():
     assert [s["name"] for s in attainment(db, semester=2)["subjects"]] == ["Physics"]
 
 
-def test_too_many_courses_asks_for_a_narrower_scope_and_works_nothing_out(monkeypatch):
+def test_large_scopes_are_processed_in_bounded_batches_instead_of_rejected(monkeypatch):
     monkeypatch.setattr(ra, "MAX_SUBJECTS", 2)
     db = database(subjectDetails=[course(f"C{i}") for i in range(3)])
     out = attainment(db)
-    assert out["too_many"] is True and out["subjects_in_scope"] == 3 and out["subjects"] == []
+    assert out["too_many"] is False and out["subjects_in_scope"] == 3 and len(out["subjects"]) == 3
+    assert out["processing"] == {"state": "complete", "processed": 3, "total": 3}
     assert run(ra.build_attainment(db, INSTITUTE, programme=str(PROGRAMME), semester=9))["too_many"] is False
 
 
@@ -214,7 +215,7 @@ def test_the_export_carries_the_roll_ups_the_courses_and_a_report_info_sheet():
     response = call("reports_attainment_export", db)
     assert response.media_type == router.XLSX and "co-po-attainment-" in response.headers["content-disposition"]
     book = load_workbook(io.BytesIO(response.body))
-    assert book.sheetnames == ["Programmes", "Batches", "Courses", "Report info"]
+    assert book.sheetnames == ["Programmes", "Batches", "Courses", "Report info", "CO details", "PO weights", "Summary"]
     programmes = list(book["Programmes"].iter_rows(min_row=2, values_only=True))[0]
     assert programmes[:4] == ("B.Tech CSE", 1, 1, 2) and programmes[4:] == (40.0, 0.0)
     course_row = list(book["Courses"].iter_rows(min_row=2, values_only=True))[0]
@@ -224,14 +225,14 @@ def test_the_export_carries_the_roll_ups_the_courses_and_a_report_info_sheet():
     assert info["Scope"] == "All semesters | All programmes | All batches"
 
 
-def test_the_export_refuses_a_scope_with_too_many_courses(monkeypatch):
+def test_the_export_includes_every_course_across_batches(monkeypatch):
     monkeypatch.setattr(ra, "MAX_SUBJECTS", 1)
-    with pytest.raises(HTTPException) as error:
-        call("reports_attainment_export", database(subjectDetails=[course("A"), course("B")]))
-    assert error.value.status_code == 400
+    result = call("reports_attainment_export", database(subjectDetails=[course("A"), course("B")]))
+    book = load_workbook(io.BytesIO(result.body))
+    assert book["Courses"].max_row == 3
 
 
-@pytest.mark.parametrize("name", ["reports_attainment_summary", "reports_attainment_export"])
+@pytest.mark.parametrize("name", ["reports_attainment_summary", "reports_attainment_export", "reports_attainment_stream"])
 @pytest.mark.parametrize("role", [1, 3, 4, 5, 6, 7, None])
 def test_only_an_institute_admin_may_use_the_routes(name, role):
     with pytest.raises(HTTPException) as error:

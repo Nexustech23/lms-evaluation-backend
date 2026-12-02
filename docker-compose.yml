@@ -56,6 +56,41 @@ services:
     networks:
       - lms-shared
 
+  # Dedicated deterministic reporting worker. This profile does not enable AI jobs.
+  lms-report-worker:
+    build:
+      context: .
+      args:
+        APP_GIT_COMMIT: ${APP_GIT_COMMIT:-unknown}
+        APP_SOURCE_DIRTY: ${APP_SOURCE_DIRTY:-unknown}
+    command: arq app.report_worker.WorkerSettings
+    profiles: ["reports"]
+    env_file:
+      - .env
+    volumes:
+      - ./logs:/app/logs
+    restart: unless-stopped
+    networks:
+      - lms-shared
+
+  # Optional snapshot exports, isolated from calculations and general AI work.
+  # Enable only after deferred Phase 8 verification and REPORT_EXPORTS_ENABLED.
+  lms-report-export-worker:
+    build:
+      context: .
+      args:
+        APP_GIT_COMMIT: ${APP_GIT_COMMIT:-unknown}
+        APP_SOURCE_DIRTY: ${APP_SOURCE_DIRTY:-unknown}
+    command: arq app.report_export_worker.WorkerSettings
+    profiles: ["report-exports"]
+    env_file:
+      - .env
+    volumes:
+      - ./logs:/app/logs
+    restart: unless-stopped
+    networks:
+      - lms-shared
+
 networks:
   lms-shared:
     external: true
