@@ -37,6 +37,12 @@ from app.api.routers import (
     relative_grading,
     reports_by_view,
     reports_overview,
+    reports_co_register,
+    reports_po_register,
+    reports_course_po,
+    reports_credit_distribution,
+    reports_faculty_load,
+    reports_course_pass,
     reports_exports,
     reports_packs,
     roadmap,
@@ -215,6 +221,12 @@ app.include_router(student_subjects.router)
 app.include_router(student_dashboard.router)
 app.include_router(student_results.router)
 app.include_router(reports_overview.router)
+app.include_router(reports_co_register.router)
+app.include_router(reports_po_register.router)
+app.include_router(reports_course_po.router)
+app.include_router(reports_credit_distribution.router)
+app.include_router(reports_faculty_load.router)
+app.include_router(reports_course_pass.router)
 app.include_router(reports_exports.router)
 app.include_router(reports_packs.router)
 app.include_router(reports_packs.public_router)
