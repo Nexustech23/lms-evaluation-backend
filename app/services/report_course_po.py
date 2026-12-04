@@ -95,11 +95,14 @@ def course_matrix(course, raw, columns, po_state):
 
 
 async def build(db, institute_id, programme=None, department=None, batch=None, semester=None,
-                search='', status='all', page=1, page_size=25, export=False):
+                search='', status='all', page=1, page_size=25, export=False, course=None):
     if status not in ('all', 'with_matrix', 'recorded', 'partial', 'missing'):
         raise HTTPException(400, 'Invalid mapping status')
     if page < 1 or not 1 <= page_size <= 100:
         raise HTTPException(400, 'Invalid pagination')
+    selected_course = course
+    if selected_course:
+        catalogue.oid(selected_course, "course")
     base = await catalogue.build(db, institute_id, programme, department, batch, semester, export=True)
     courses = base['courses']['items']
     ids = [ObjectId(c['id']) for c in courses]
@@ -135,13 +138,13 @@ async def build(db, institute_id, programme=None, department=None, batch=None, s
         coverage.append({'id': group['id'], 'name': group['name'], **{s: sum(r['status'] == s for r in members)
                                                                                 for s in ('recorded', 'partial', 'missing')}})
     needle = search.strip().casefold()
-    matched = [r for r in rows if (status == 'all' or r['status'] == status or status == 'with_matrix' and r['has_matrix']) and
+    matched = [r for r in rows if (not selected_course or r['id'] == selected_course) and (status == 'all' or r['status'] == status or status == 'with_matrix' and r['has_matrix']) and
                (not needle or needle in ' '.join([r['name'], r['code'], r['programme'], r['department']]).casefold())]
     total = len(matched)
     pages = max(1, (total + page_size - 1) // page_size)
     page = min(page, pages)
     return {**{key: base[key] for key in ('institute', 'generated_at', 'scope', 'scope_labels', 'filters')},
-        'selection': {'search': search.strip(), 'status': status}, 'note': NOTE,
+        'selection': {'search': search.strip(), 'status': status, 'course':selected_course}, 'note': NOTE,
         'summary': {'total': len(rows), 'with_matrix': sum(r['has_matrix'] for r in rows),
                     'missing': sum(r['status'] == 'missing' for r in rows), 'partial': sum(r['status'] == 'partial' for r in rows)},
         'groups': [{k: v for k, v in g.items() if k != 'po_state'} for g in groups.values()], 'coverage': coverage,

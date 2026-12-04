@@ -1,8 +1,9 @@
 """Recorded allocations and periods only; never infers delivered hours or overload."""
 import asyncio
-import html
 import io
+import re
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from bson import ObjectId
@@ -13,13 +14,50 @@ from app.models.user import FACULTY
 
 from app.services import report_credit_distribution as catalogue
 from app.services.report_co_register import label, oid
+from app.services.report_faculty_load_pdf import pdf_html  # noqa: F401  (used by the router)
 
 NOTE = ('This report sums saved course allocations in the selected academic scope. Each course offering is counted once. '
         'Different batches/semesters are separate offerings. Credits are not converted to hours. Teaching periods are '
         'reported in their stored unit: duration, weekly/annual basis, delivered hours and workload limits are not inferred. '
         'Missing/invalid values are excluded; recorded zeroes remain included. Unassigned or unresolved links are not '
         'credited to a guessed faculty member. Search, faculty and allocation status filter the detail tables/downloads; '
-        'cards/charts retain the academic scope. Inactive profiles can appear in historical allocations.')
+        'cards/charts retain the academic scope. '
+        'The current semester is worked out from the batch start year (saved, or written in the batch name), with two semesters '
+        'a year from July; batches whose year is not known are left out and counted. Inactive profiles can appear in historical allocations.')
+
+
+SESSIONS = ('current', 'all')
+STATUSES = ('all', 'assigned', 'unassigned', 'unresolved', 'gaps')
+SESSION_START_MONTH = 7  # the college year starts in July and has two semesters
+YEARS_IN_NAME = re.compile(r'(?<!\d)((?:19|20)\d{2})\s*[-\u2013/]\s*(?:(?:19|20)\d{2}|\d{2})(?!\d)')
+
+
+def start_year_of(batch):
+    """The saved start year, else the year written in the batch name, else None (never guessed)."""
+    saved = batch.get('start_year')
+    if type(saved) is int and 1900 <= saved <= 2100:
+        return saved
+    found = YEARS_IN_NAME.search(label(batch.get('batch_name')))
+    return int(found.group(1)) if found else None
+
+
+def current_semester(batch, duration_years, today, programme_semesters=None):
+    """(semester, state): state is running, not_started, finished or unknown."""
+    start = start_year_of(batch)
+    # The programme's count wins: a batch may hold only the semesters created so far.
+    total = next((n for n in (programme_semesters, batch.get('total_semesters')) if type(n) is int and n > 0), None)
+    if type(duration_years) is int and duration_years > 0:
+        if total and total != 2 * duration_years:
+            return None, 'unknown'  # not two semesters a year, so the rule below does not apply
+        total = total or 2 * duration_years
+    if start is None:
+        return None, 'unknown'
+    value = 2 * (today.year - start) + (1 if today.month >= SESSION_START_MONTH else 0)
+    if value < 1:
+        return None, 'not_started'
+    if total and value > total:
+        return None, 'finished'
+    return value, 'running'
 
 
 def ref(value):
@@ -31,12 +69,31 @@ def metric(rows, field):
     return catalogue.number(sum(values, Decimal(0))) if values else None
 
 
+def average(assigned):
+    """Average periods of the teachers who have at least one usable period value."""
+    usable = [r for r in assigned if r['_periods'] is not None]
+    people = {r['faculty_id'] for r in usable}
+    return round(float(sum((r['_periods'] for r in usable), Decimal(0)) / len(people)), 1) if people else None
+
+
+def subject_key(row):
+    return (row['programme_id'], row['name'].casefold() or row['id'])
+
+
+def by_semester(members):
+    groups = defaultdict(list)
+    for row in members:
+        groups[row['semester']].append(row)
+    return [{'semester': key, 'courses': len(rows), 'periods': metric(rows, 'periods')}
+            for key, rows in sorted(groups.items(), key=lambda item: item[0] or 99)]
+
+
 def summary(rows):
     assigned = [r for r in rows if r['allocation'] == 'assigned']
     return {'courses': len(rows), 'assigned': len(assigned), 'faculty': len({r['faculty_id'] for r in assigned}),
             'unassigned': sum(r['allocation'] == 'unassigned' for r in rows),
             'unresolved': sum(r['allocation'] == 'unresolved' for r in rows),
-            'gaps': len(rows) - len(assigned), 'assigned_periods': metric(assigned, 'periods'),
+            'gaps': len(rows) - len(assigned), 'average_periods': average(assigned), 'assigned_periods': metric(assigned, 'periods'),
             'assigned_credits': metric(assigned, 'credits'),
             **{f'{field}_{state}': sum(r[f'{field}_status'] == state for r in rows)
                for field in ('credits', 'periods') for state in ('missing', 'invalid', 'zero')}}
@@ -47,7 +104,9 @@ def faculty_totals(rows, roster):
     for row in rows:
         if row['allocation'] == 'assigned':
             groups[row['faculty_id']].append(row)
-    return sorted([{**roster[key], 'courses': len(members), 'credits': metric(members, 'credits'),
+    return sorted([{**roster[key], 'courses': len(members), 'subjects': len({subject_key(r) for r in members}),
+        'departments': sorted({r['department'] for r in members if r['department']}, key=str.casefold),
+        'semesters': by_semester(members), 'credits': metric(members, 'credits'),
         'periods': metric(members, 'periods'),
         **{f'{field}_{state}': sum(r[f'{field}_status'] == state for r in members)
            for field in ('credits', 'periods') for state in ('missing', 'invalid', 'zero')}}
@@ -55,17 +114,34 @@ def faculty_totals(rows, roster):
 
 
 async def build(db, institute_id, programme=None, department=None, batch=None, semester=None,
-                faculty=None, search='', status='all', page=1, page_size=25, export=False):
-    if status not in ('all', 'assigned', 'unassigned', 'unresolved') or page < 1 or not 1 <= page_size <= 100:
+                faculty=None, search='', status='all', page=1, page_size=25, export=False, session='all', today=None):
+    if status not in STATUSES or session not in SESSIONS or page < 1 or not 1 <= page_size <= 100:
         raise HTTPException(400, 'Invalid allocation status or pagination')
     base = await catalogue.build(db, institute_id, programme, department, batch, semester, export=True)
     courses = base['courses']['items']
     ids = [ObjectId(c['id']) for c in courses]
-    details, staff = await asyncio.gather(
+    today = today or datetime.now(timezone(timedelta(hours=5, minutes=30))).date()  # India
+    details, staff, batches, programmes, links = await asyncio.gather(
         db['subjectDetails'].find({'institute_id': institute_id, '_id': {'$in': ids}},
             {'faculty_id': 1, 'credits': 1, 'teaching_periods': 1}).to_list(None),
         db['facultyDetails'].find({'institute_id': institute_id, 'is_deleted': {'$ne': True}, 'deleted': {'$ne': True}},
-            {'user_id': 1, 'employee_code': 1, 'designation': 1, 'is_active': 1}).to_list(None))
+            {'user_id': 1, 'employee_code': 1, 'designation': 1, 'is_active': 1}).to_list(None),
+        db['batchDetails'].find({'institute_id': institute_id},
+            {'batch_name': 1, 'start_year': 1, 'total_semesters': 1, 'programme_id': 1}).to_list(None),
+        db['programmeDetails'].find({'institute_id': institute_id}, {'duration_years': 1, 'total_semesters': 1}).to_list(None),
+        # The whole college, not only this scope: a teacher busy in another department is not free.
+        db['subjectDetails'].find({'institute_id': institute_id, 'is_deleted': {'$ne': True}, 'faculty_id': {'$nin': [None, '']}},
+            {'faculty_id': 1, 'batch_id': 1, 'semester': 1}).to_list(None))
+    length = {p['_id']: (p.get('duration_years'), p.get('total_semesters')) for p in programmes}
+    running = {}
+    for b in batches:
+        duration, semesters = length.get(b.get('programme_id'), (None, None))
+        running[str(b['_id'])] = current_semester(b, duration, today, semesters)
+
+    def in_session(batch_id, semester_no):
+        """True, False, or None when the batch's current semester is not known."""
+        value, state = running.get(str(batch_id), (None, 'unknown'))
+        return None if state == 'unknown' else state == 'running' and value == semester_no
     details = {str(d['_id']): d for d in details}
     user_ids = []
     for f in staff:
@@ -106,15 +182,27 @@ async def build(db, institute_id, programme=None, department=None, batch=None, s
         profile = roster.get(selected, {})
         credits, cstate = catalogue.credit_value(source.get('credits'))
         periods, pstate = catalogue.credit_value(source.get('teaching_periods'))
-        rows.append({**{k: course[k] for k in ('id', 'name', 'code', 'programme', 'programme_id', 'department', 'batch', 'semester')},
+        rows.append({**{k: course[k] for k in ('id', 'name', 'code', 'programme', 'programme_id', 'department', 'department_id', 'batch', 'batch_id', 'semester')},
             'faculty_id': selected, 'faculty_name': profile.get('name', ''), 'employee_code': profile.get('employee_code', ''),
             'inactive': profile.get('inactive', False), 'name_missing': profile.get('name_missing', False),
             'allocation': allocation, '_credits': credits, '_periods': periods,
             'credits': catalogue.number(credits), 'periods': catalogue.number(periods),
             'credits_status': cstate, 'periods_status': pstate})
+    states = [(in_session(c['batch_id'], c['semester']), c) for c in courses]
+    if session == 'current':
+        keep = {c['id'] for state, c in states if state}
+        rows = [r for r in rows if r['id'] in keep]
+    busy = set()
+    for link in links:
+        if session == 'all' or in_session(link.get('batch_id'), link.get('semester')) is not False:
+            busy |= aliases.get(ref(link['faculty_id']), set())
+    free = sorted([f for key, f in roster.items() if key not in busy and not f['inactive']],
+                  key=lambda r: (r['name'].casefold(), r['id']))
+    shown_batches = {c['batch_id'] for _, c in states}
+    unknown = {c['batch_id'] for state, c in states if state is None}
     needle = search.strip().casefold()
     matches = [r for r in rows if (not faculty_id or r['faculty_id'] == str(faculty_id)) and
-        (status == 'all' or r['allocation'] == status) and (not needle or needle in ' '.join(
+        (status == 'all' or r['allocation'] == status or status == 'gaps' and r['allocation'] != 'assigned') and (not needle or needle in ' '.join(
             r[k] for k in ('name', 'code', 'programme', 'department', 'batch', 'faculty_name', 'employee_code')).casefold())]
     groups = defaultdict(list)
     for row in rows:
@@ -122,19 +210,39 @@ async def build(db, institute_id, programme=None, department=None, batch=None, s
     coverage = [{'id': key or 'unassigned', 'name': members[0]['programme'],
         **{state: sum(r['allocation'] == state for r in members) for state in ('assigned', 'unassigned', 'unresolved')}}
         for key, members in groups.items()]
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row['department_id']].append(row)
+    departments = sorted([{'id': key or 'unassigned', 'name': members[0]['department'], 'programme': members[0]['programme'],
+        **{state: sum(r['allocation'] == state for r in members) for state in ('assigned', 'unassigned', 'unresolved')}}
+        for key, members in groups.items()], key=lambda g: (-(g['unassigned'] + g['unresolved']), g['name'].casefold(), g['id']))
     count = len(matches)
     pages = max(1, (count + page_size - 1) // page_size)
     page = min(page, pages)
     return {**{k: base[k] for k in ('institute', 'generated_at', 'scope', 'scope_labels')},
+        'session': {'mode': session, 'date': today.isoformat(), 'unknown_batches': len(unknown),
+                    'unknown_courses': sum(state is None for state, _ in states),
+                    'batches': sorted([{'id': str(b['_id']), 'name': label(b.get('batch_name')), 'semester': running[str(b['_id'])][0],
+                                        'state': running[str(b['_id'])][1]} for b in batches if str(b['_id']) in shown_batches],
+                                      key=lambda b: (b['name'].casefold(), b['id']))},
+        'free_faculty': free, 'department_coverage': departments,
         'selection': {'faculty': str(faculty_id) if faculty_id else None,
                       'faculty_name': (roster.get(str(faculty_id), {}).get('name') or roster.get(str(faculty_id), {}).get('employee_code') or 'Name not recorded') if faculty_id else '',
                       'search': search.strip(), 'status': status},
         'filters': {**base['filters'], 'faculty': sorted(roster.values(), key=lambda r: (r['name'].casefold(), r['id']))},
-        'summary': summary(rows), 'matching_summary': summary(matches), 'coverage': coverage,
+        'summary': {**summary(rows), 'free': len(free)}, 'matching_summary': summary(matches), 'coverage': coverage,
         'faculty_load': faculty_totals(rows, roster), 'matching_faculty': faculty_totals(matches, roster),
         'courses': {'items': [{k: v for k, v in r.items() if k not in ('_credits', '_periods')}
                             for r in (matches if export else matches[(page - 1) * page_size:page * page_size])],
                     'total': count, 'page': page, 'pages': pages}, 'note': NOTE}
+
+
+def session_label(report):
+    return f"Current semester on {report['session']['date']}" if report['session']['mode'] == 'current' else 'All sessions'
+
+
+def left_out(report):
+    return report['session']['unknown_courses'] if report['session']['mode'] == 'current' else 0
 
 
 HEADERS = ['Programme', 'Department', 'Batch', 'Semester', 'Course code', 'Course name', 'Faculty', 'Employee code',
@@ -158,12 +266,18 @@ def workbook(report):
     for title, rows in [('Scope faculty load', report['faculty_load']), ('Matching faculty load', report['matching_faculty'])]:
         sheet = book.create_sheet(title)
         sheet.append(['Faculty', 'Employee code', 'Designation', 'Courses', 'Credits', 'Recorded periods', 'Inactive profile',
-                      'Missing period values', 'Invalid period values', 'Zero period values'])
+                      'Missing period values', 'Invalid period values', 'Zero period values', 'Different subjects', 'Departments of courses'])
         for r in rows:
             sheet.append([r['name'] or 'Name not recorded', r['employee_code'], r['designation'], r['courses'], r['credits'], r['periods'],
-                          'Yes' if r['inactive'] else '', r['periods_missing'], r['periods_invalid'], r['periods_zero']])
+                          'Yes' if r['inactive'] else '', r['periods_missing'], r['periods_invalid'], r['periods_zero'],
+                          r['subjects'], ', '.join(r['departments'])])
+    sheet = book.create_sheet('Teachers without courses')
+    sheet.append(['Faculty', 'Employee code', 'Designation'])
+    for r in report['free_faculty']:
+        sheet.append([r['name'] or 'Name not recorded', r['employee_code'], r['designation']])
     info = book.create_sheet('Report info')
     for k, v in [('Institute', report['institute']), ('Generated UTC', report['generated_at']), *report['scope_labels'].items(),
+                 ('Session', session_label(report)), ('Courses left out: current semester not known', left_out(report)),
                  ('Selected faculty', report['selection']['faculty_name']), ('Search', report['selection']['search']),
                  ('Allocation status', report['selection']['status']), ('Method', NOTE)]:
         info.append([k, v])
@@ -185,37 +299,3 @@ def workbook(report):
     output = io.BytesIO()
     book.save(output)
     return output.getvalue()
-
-
-def pdf_html(report):
-    e = lambda v: html.escape(str(v if v is not None and v != '' else '-'))
-    def table(headers, rows):
-        return '<table><thead><tr>' + ''.join(f'<th>{e(h)}</th>' for h in headers) + '</tr></thead><tbody>' + (
-            ''.join('<tr>' + ''.join(f'<td>{e(v)}</td>' for v in row) + '</tr>' for row in rows) or
-            f'<tr><td colspan="{len(headers)}">No matching records.</td></tr>') + '</tbody></table>'
-    scope = ' · '.join(f'{k.title()}: {v}' for k, v in {**report['scope_labels'],
-        'faculty': report['selection']['faculty_name'] or 'All', 'search': report['selection']['search'], 'status': report['selection']['status']}.items())
-    details = []
-    for r in report['courses']['items']:
-        staff = r['faculty_name'] or ('Name not recorded' if r['allocation'] == 'assigned' else '')
-        if r['employee_code']:
-            staff += '\n' + r['employee_code']
-        if r['inactive']:
-            staff += '\nInactive profile'
-        notes = [f'{field.title()}: {r[field + "_status"]}' for field in ('credits', 'periods')
-                 if r[field + '_status'] != 'positive']
-        details.append([f'{r["code"]}\n{r["name"]}', f'{r["programme"]}\n{r["department"]}',
-            f'{r["batch"]}\nSemester {r["semester"] if r["semester"] is not None else "-"}',
-            staff, r['allocation'], r['credits'], r['periods'], '\n'.join(notes)])
-    return ('<!doctype html><html><head><meta charset="utf-8"><style>@page{size:A4 landscape}body{font:10px Arial;color:#20364a}'
-        'table{width:100%;border-collapse:collapse;margin:10px 0 14px}th,td{border:1px solid #d9e0e7;padding:5px;text-align:left;'
-        'vertical-align:top;white-space:pre-line;overflow-wrap:break-word}th{background:#f1f5f9}thead{display:table-header-group}h2{font-size:15px;margin:14px 0 8px}'
-        '</style></head><body><h1>Faculty Teaching Load</h1>'
-        f'<p>{e(report["institute"])} · {e(report["generated_at"][:16].replace("T", " "))} UTC</p><p>{e(scope)}</p><p>{e(NOTE)}</p>'
-        + '<h2>Scope and matching totals</h2>' + table(['Scope', 'Courses', 'Assigned', 'Faculty', 'Allocation gaps', 'Periods on assigned courses'],
-            [[name, r['courses'], r['assigned'], r['faculty'], r['gaps'], r['assigned_periods']]
-             for name, r in [('Academic scope', report['summary']), ('Matching allocations', report['matching_summary'])]])
-        + '<h2>Faculty load — matching allocations</h2>' + table(['Faculty', 'Employee code', 'Courses', 'Credits', 'Recorded periods'],
-            [[r['name'] or 'Name not recorded', r['employee_code'], r['courses'], r['credits'], r['periods']] for r in report['matching_faculty']])
-        + '<h2>Matching course allocations</h2>' + table(['Course', 'Programme / department', 'Batch / semester',
-            'Faculty / employee', 'Allocation', 'Credits', 'Recorded periods', 'Data notes'], details) + '</body></html>')

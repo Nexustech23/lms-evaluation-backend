@@ -13,9 +13,9 @@ from openpyxl.styles import Alignment, Font
 from app.models.institute import institute_type_of
 from app.services.reports_overview import institute_name_of
 
-STATUSES = {'all', 'documented', 'incomplete', 'missing'}
+STATUSES = {'all', 'documented', 'incomplete', 'missing', 'attention'}
 NOTE = ('This register lists the currently saved course outcomes. Documentation status checks codes and statements only; '
-        'it does not certify academic quality, approval, or historical versions. Charts cover the academic scope; '
+        'it does not certify academic quality or approval. Recent changes are tracked from feature activation only. Charts cover the academic scope; '
         'search and documentation status filter the register and downloads.')
 
 
@@ -47,8 +47,11 @@ def outcome_rows(raw):
 
 
 async def build(db, institute_id, programme=None, department=None, batch=None, semester=None,
-                search='', status='all', page=1, page_size=25, export=False):
+                search='', status='all', page=1, page_size=25, export=False, grouped=False, review="all"):
+    if review not in ('all', 'overdue', 'due_soon', 'up_to_date', 'unscheduled'):
+        raise HTTPException(400, 'Invalid review filter')
     if status not in STATUSES:
+
         raise HTTPException(400, 'Invalid documentation status')
     if page < 1 or page_size < 1 or page_size > 100:
         raise HTTPException(400, 'Invalid pagination')
@@ -85,7 +88,7 @@ async def build(db, institute_id, programme=None, department=None, batch=None, s
             query[f'{key}_id'] = value
     # Semester options come from courses in the academic scope, not exam results.
     subjects = await db['subjectDetails'].find(query, {'subject_name': 1, 'subject_code': 1, 'co': 1,
-        'programme_id': 1, 'department_id': 1, 'batch_id': 1, 'semester': 1}).to_list(None)
+        'programme_id': 1, 'department_id': 1, 'batch_id': 1, 'semester': 1, 'co_register': 1}).to_list(None)
     semesters = sorted({s['semester'] for s in subjects if type(s.get('semester')) is int and 1 <= s['semester'] <= 20})
     courses, groups = [], {}
     for subject in subjects:
@@ -99,6 +102,9 @@ async def build(db, institute_id, programme=None, department=None, batch=None, s
             ref = subject.get(f'{key}_id')
             row[key] = lookup[key].get(ref, {}).get(f'{key}_name') or ''
             row[f'{key}_id'] = str(ref) if ref else None
+        from app.services.co_register_maintenance import review_state
+        row['maintenance'] = subject.get('co_register') or {}
+        row['review_state'] = review_state(row['maintenance'])
         courses.append(row)
         group_id = row['programme_id'] or 'unassigned'
         group = groups.setdefault(group_id, {'id': group_id, 'name': row['programme'],
@@ -110,7 +116,8 @@ async def build(db, institute_id, programme=None, department=None, batch=None, s
                'incomplete': sum(r['status'] == 'incomplete' for r in courses),
                'documented': sum(r['status'] == 'documented' for r in courses)}
     needle = search.strip().casefold()
-    filtered = [r for r in courses if (status == 'all' or r['status'] == status) and
+    reviews = {key: sum(r['review_state'] == key for r in courses) for key in ('overdue', 'due_soon', 'up_to_date', 'unscheduled')}
+    filtered = [r for r in courses if (review == 'all' or r['review_state'] == review) and (status == 'all' or r['status'] == status or (status == 'attention' and r['status'] != 'documented')) and
                 (not needle or needle in ' '.join([r['name'], r['code'], r['programme'],
                  *[f"{co['code']} {co['statement']}" for co in r['outcomes']]]).casefold())]
     total = len(filtered)
@@ -118,11 +125,29 @@ async def build(db, institute_id, programme=None, department=None, batch=None, s
     page = min(page, pages)
     if export and sum(max(1, r['co_count']) for r in filtered) > 20000:
         raise HTTPException(400, 'Too many outcome rows to export; choose a smaller academic scope')
-    return {'institute': institute_name_of(institute), 'generated_at': datetime.now(timezone.utc).isoformat(),
+    course_groups = None
+    if grouped and not export:
+        # Group the complete filtered scope before pagination: never split one name across pages.
+        by_name = {}
+        for row in filtered:
+            key = (row['programme_id'], row['name'].casefold() if row['name'] else row['id'])
+            group = by_name.setdefault(key, {'id': row['id'], 'name': row['name'],
+                                            'programme': row['programme'], 'offerings': []})
+            group['offerings'].append(row)
+        groups_list = sorted(by_name.values(), key=lambda g: (g['programme'].casefold(), g['name'].casefold(), g['id']))
+        group_pages = max(1, (len(groups_list) + page_size - 1) // page_size)
+        group_page = min(page, group_pages)
+        course_groups = {'items': groups_list[(group_page - 1) * page_size:group_page * page_size],
+                         'total': len(groups_list), 'page': group_page, 'pages': group_pages, 'page_size': page_size}
+    attention = [r for r in courses if r['status'] != 'documented']
+    attention.sort(key=lambda r: (r['status'] != 'missing', r['name'].casefold(), r['id']))
+    return {'course_groups': course_groups, 'reviews': reviews,
+        'attention': {'total': len(attention), 'items': attention[:5]},
+        'institute': institute_name_of(institute), 'generated_at': datetime.now(timezone.utc).isoformat(),
         'scope': {**{k: str(v) if v else None for k, v in scope.items()}, 'semester': semester},
         'scope_labels': {**{k: lookup[k].get(v, {}).get(f'{k}_name') or 'All' for k, v in scope.items()},
                          'semester': semester if semester is not None else 'All'},
-        'selection': {'search': search.strip(), 'status': status}, 'summary': summary,
+        'selection': {'search': search.strip(), 'status': status, 'review': review}, 'summary': summary,
         'coverage': sorted(groups.values(), key=lambda g: (g['name'].casefold(), g['id'])),
         'filters': {'programmes': [{'id': str(p['_id']), 'name': p.get('programme_name') or ''} for p in programmes],
             'departments': [{'id': str(d['_id']), 'name': d.get('department_name') or '',
@@ -165,6 +190,16 @@ def workbook(report):
         cell.font = Font(bold=True)
     for col in 'ABCDEFGHIJ':
         sheet.column_dimensions[col].width = 70 if col == 'H' else 24
+    maintenance = book.create_sheet('CO maintenance')
+    maintenance.append(['Course ID', 'Course', 'Batch', 'Semester', 'Owner faculty ID', 'Last review', 'Review due', 'Review status', 'CO', 'Bloom level', 'Topic', 'Unit'])
+    for course in report['courses']['items']:
+        saved = course.get('maintenance') or {}
+        for item in saved.get('metadata') or [{}]:
+            maintenance.append([course['id'], course['name'], course['batch'], course['semester'], saved.get('owner_id'),
+                saved.get('reviewed_on'), saved.get('review_due'), course.get('review_state'), item.get('code'), item.get('bloom'), item.get('topic'), item.get('unit')])
+            for cell in maintenance[maintenance.max_row]:
+                if isinstance(cell.value, str): cell.data_type = 's'
+    maintenance.freeze_panes = 'A2'
     info = book.create_sheet('Report info')
     for key, value in [('Institute', report['institute']), ('Generated UTC', report['generated_at']),
                        *report['scope_labels'].items(), *report['selection'].items(), ('Notes', NOTE)]:
