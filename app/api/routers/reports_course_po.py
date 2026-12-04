@@ -12,21 +12,21 @@ router = APIRouter(tags=['reports'], dependencies=[Depends(get_current_identity)
 @router.get('/reports/course-po-matrix')
 async def course_po_matrix(response: Response, programme: Optional[str] = None, department: Optional[str] = None,
         batch: Optional[str] = None, semester: Optional[int] = Query(None, ge=1, le=20), search: str = Query('', max_length=150),
-        status: str = 'all', page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=100),
+        status: str = 'all', course: Optional[str] = None, page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=100),
         identity=Depends(get_current_identity), db=Depends(get_database)):
     institute = await _admin_institute(identity, db)
     response.headers['Cache-Control'] = 'no-store'
-    return await report.build(db, institute, programme, department, batch, semester, search, status, page, page_size)
+    return await report.build(db, institute, programme, department, batch, semester, search, status, page, page_size, course=course)
 
 
 @router.get('/reports/course-po-matrix/{format}')
 async def export_matrix(format: str, programme: Optional[str] = None, department: Optional[str] = None,
         batch: Optional[str] = None, semester: Optional[int] = Query(None, ge=1, le=20), search: str = Query('', max_length=150),
-        status: str = 'all', identity=Depends(get_current_identity), db=Depends(get_database)):
+        status: str = 'all', course: Optional[str] = None, identity=Depends(get_current_identity), db=Depends(get_database)):
     if format not in ('export', 'pdf'):
         raise HTTPException(404, 'Unknown export format')
     institute = await _admin_institute(identity, db)
-    data = await report.build(db, institute, programme, department, batch, semester, search, status, export=True)
+    data = await report.build(db, institute, programme, department, batch, semester, search, status, export=True, course=course)
     if format == 'pdf':
         if data['courses']['total'] > 300 or any(len(g['columns']) > 18 for g in data['groups']):
             raise HTTPException(400, 'Choose a smaller scope for PDF, or download Excel')

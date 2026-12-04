@@ -165,6 +165,13 @@ def test_http_register_and_excel_use_same_filters_and_enforce_role():
             assert response.headers['cache-control'] == 'no-store'
             data = response.json()
             assert data['courses']['total'] == 10 and len(data['courses']['items']) == 5
+            grouped = await client.get('/reports/course-outcome-register', params={'grouped': 'true', 'page_size': 2, 'status':'attention'})
+            assert grouped.status_code == 200
+            assert grouped.json()['course_groups']['total'] == 20
+            assert len(grouped.json()['course_groups']['items']) == 2
+            attention_export = await client.get('/reports/course-outcome-register/export', params={'status':'attention'})
+            assert attention_export.status_code == 200
+            assert load_workbook(io.BytesIO(attention_export.content)).active.max_row == 21
             download = await client.get('/reports/course-outcome-register/export', params={'status': 'missing'})
             assert download.status_code == 200
             assert load_workbook(io.BytesIO(download.content)).active.max_row == 11
@@ -176,3 +183,33 @@ def test_http_register_and_excel_use_same_filters_and_enforce_role():
     finally:
         app.dependency_overrides.clear()
         app.dependency_overrides.update(previous)
+
+
+def test_group_pagination_keeps_all_batches_and_separates_programmes():
+    db = world(0)
+    for i in range(14):
+        db.database.subjectDetails.insert_one({'institute_id': I, 'programme_id': P, 'department_id': D,
+            'batch_id': B, 'subject_name': 'Physics', 'subject_code': f'P{i}', 'semester': 1,
+            'co': [{'co_code':'CO1','description':f'Outcome {i}'}]})
+    db.database.subjectDetails.insert_one({'institute_id':I,'programme_id':P,'subject_name':'Zoology','co':[]})
+    grouped = build(db, grouped=True, page_size=1)
+    assert grouped['course_groups']['total'] == 2
+    assert len(grouped['course_groups']['items'][0]['offerings']) == 14
+    assert len({r['id'] for r in grouped['course_groups']['items'][0]['offerings']}) == 14
+    assert build(db,grouped=True,page_size=1,page=2)['course_groups']['items'][0]['name'] == 'Zoology'
+    assert len(build(db,export=True)['courses']['items']) == 15
+    extra = ObjectId()
+    db.database.programmeDetails.insert_one({'_id':extra,'institute_id':I,'programme_name':'M.Tech'})
+    db.database.subjectDetails.insert_one({'institute_id':I,'programme_id':extra,'subject_name':'Physics','co':[]})
+    assert build(db,grouped=True)['course_groups']['total'] == 3
+    assert 'Secret' not in str(grouped)
+
+
+def test_attention_uses_academic_scope_and_reports_overflow_honestly():
+    data = build(world(15),grouped=True,search='not found',status='documented')
+    assert data['course_groups']['total'] == 0
+    assert data['attention']['total'] == 10 and len(data['attention']['items']) == 5
+    assert all(r['status']=='missing' for r in data['attention']['items'])
+    scoped = build(world(3),grouped=True,semester=1)
+    assert scoped['attention']['total'] == 1
+    assert all(r['semester']==1 for r in scoped['attention']['items'])

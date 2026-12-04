@@ -1,5 +1,6 @@
 import asyncio
 import io
+from datetime import date
 
 import httpx
 import pytest
@@ -116,7 +117,7 @@ def test_downloads_all_matching_courses_and_safe_names():
     assert book['Matching allocations'].max_row == 4
     cell = book['Matching allocations']['G2']
     assert cell.value.startswith('=') and cell.data_type == 's'
-    assert len(book.sheetnames) == 4
+    assert len(book.sheetnames) == 5 and 'Teachers without courses' in book.sheetnames
     markup = service.pdf_html(report)
     assert '<script>' not in markup and '&lt;script&gt;' in markup
     assert 'weekly' in markup and 'delivered hours' in markup
@@ -148,3 +149,96 @@ def test_http_authorisation_filters_and_export():
     finally:
         app.dependency_overrides.clear()
         app.dependency_overrides.update(previous)
+
+
+DEC, JAN, JUN, JUL = date(2026, 12, 3), date(2027, 1, 5), date(2027, 6, 30), date(2027, 7, 1)
+
+
+@pytest.mark.parametrize('batch, duration, today, expected', [
+    ({'batch_name': 'CSE 2023-2027', 'total_semesters': 8}, 4, DEC, (7, 'running')),
+    ({'batch_name': 'CSE 2023-27', 'total_semesters': 8}, 4, JAN, (8, 'running')),
+    ({'batch_name': 'CSE 2023-2027', 'total_semesters': 8}, 4, JUN, (8, 'running')),
+    ({'batch_name': 'CSE 2023-2027', 'total_semesters': 8}, 4, JUL, (None, 'finished')),
+    ({'batch_name': 'CSE 2026-2030', 'total_semesters': 8}, 4, DEC, (1, 'running')),
+    ({'batch_name': 'CSE 2027-2031', 'total_semesters': 8}, 4, DEC, (None, 'not_started')),
+    ({'batch_name': 'wrong 2020-2024', 'start_year': 2025, 'total_semesters': 8}, 4, DEC, (3, 'running')),
+    ({'batch_name': 'CSE 2023-2027'}, 4, JUL, (None, 'finished')),
+    ({'batch_name': 'CSE 2025-2029'}, None, DEC, (3, 'running')),
+    ({'batch_name': '56-66', 'total_semesters': 8}, 4, DEC, (None, 'unknown')),
+    ({'batch_name': 'Room 2025', 'total_semesters': 8}, 4, DEC, (None, 'unknown')),
+    ({'batch_name': None, 'start_year': True}, 4, DEC, (None, 'unknown')),
+    ({'batch_name': 'MBA 2025-2027', 'total_semesters': 6}, 2, DEC, (None, 'unknown'))])
+def test_current_semester_is_worked_out_and_never_guessed(batch, duration, today, expected):
+    assert service.current_semester(batch, duration, today) == expected
+
+
+def test_programme_length_wins_over_an_incomplete_batch():
+    batch = {'batch_name': 'CSE 2023-2027', 'total_semesters': 6}
+    assert service.current_semester(batch, 4, DEC, 8) == (7, 'running')
+    assert service.current_semester(batch, 4, DEC, 12) == (None, 'unknown')
+    assert service.current_semester(batch, 4, DEC, 0) == (None, 'unknown')
+
+
+def test_current_session_keeps_only_running_courses_and_reports_unknown_batches():
+    db = world()
+    db.database.batchDetails.update_one({'_id': B}, {'$set': {'batch_name': 'CSE 2025-2029', 'total_semesters': 8}})
+    db.database.subjectDetails.update_many({'institute_id': I}, {'$set': {'batch_id': B, 'semester': 1}})
+    db.database.subjectDetails.update_one({'subject_code': 'S0'}, {'$set': {'semester': 3}})
+    now = build(db, session='current', today=DEC)
+    assert [c['code'] for c in now['courses']['items']] == ['S0']
+    assert now['summary']['assigned_periods'] == 3 and now['summary']['average_periods'] == 3
+    assert now['session']['unknown_courses'] == 0
+    assert now['session']['batches'][0]['semester'] == 3 and now['session']['batches'][0]['state'] == 'running'
+    assert build(db, today=DEC)['summary']['courses'] == 7
+    db.database.batchDetails.update_one({'_id': B}, {'$set': {'batch_name': 'Evening'}})
+    unknown = build(db, session='current', today=DEC)
+    assert unknown['summary']['courses'] == 0 and unknown['session']['unknown_courses'] == 7
+    assert unknown['session']['unknown_batches'] == 1
+    assert 'left out' in service.pdf_html(unknown)
+    with pytest.raises(HTTPException):
+        build(db, session='weekly')
+
+
+def test_free_teachers_are_judged_on_the_whole_college_and_unknown_is_not_free():
+    db = world()
+    free = ObjectId()
+    db.database.facultyDetails.insert_one({'_id': free, 'user_id': ObjectId(), 'institute_id': I, 'designation': 'Lecturer'})
+    db.database.facultyDetails.update_one({'_id': F2}, {'$set': {'is_active': True}})
+    assert [f['id'] for f in build(db)['free_faculty']] == [str(free)] and build(db)['summary']['free'] == 1
+    # F2 teaches only one course; a scope without it must not call F2 free.
+    db.database.subjectDetails.update_one({'subject_code': 'S2'}, {'$set': {'department_id': ObjectId()}})
+    assert [f['id'] for f in build(db, department=str(D))['free_faculty']] == [str(free)]
+    # Batches with no readable year: nobody is called free because of them.
+    db.database.batchDetails.update_many({}, {'$set': {'batch_name': 'Evening'}})
+    assert [f['id'] for f in build(db, session='current', today=DEC)['free_faculty']] == [str(free)]
+    db.database.facultyDetails.update_one({'_id': free}, {'$set': {'is_active': False}})
+    assert build(db)['free_faculty'] == []
+
+
+def test_subjects_departments_semesters_and_gap_filter():
+    db = world()
+    db.database.subjectDetails.update_many({'subject_code': {'$in': ['S0', 'S6']}}, {'$set': {'subject_name': 'Physics'}})
+    db.database.subjectDetails.update_one({'subject_code': 'S6'}, {'$set': {'subject_name': ' physics '}})
+    result = build(db)
+    one = next(f for f in result['faculty_load'] if f['id'] == str(F1))
+    assert one['courses'] == 3 and one['subjects'] == 2
+    assert sum(s['courses'] for s in one['semesters']) == 3 and sum(s['periods'] for s in one['semesters']) == 10
+    assert result['summary']['average_periods'] == 5
+    coverage = result['department_coverage']
+    assert sum(g['assigned'] for g in coverage) == 4 and sum(g['unassigned'] + g['unresolved'] for g in coverage) == 3
+    assert build(db, status='gaps')['courses']['total'] == 3
+
+
+@pytest.mark.parametrize('lang, title', [('en', 'Faculty Teaching Load'), ('hi', 'संकाय शिक्षण भार'),
+                                         ('bn', 'শিক্ষকের শিক্ষণ কাজের ভার'), ('xx', 'Faculty Teaching Load')])
+def test_pdf_speaks_the_readers_language_and_asks_about_zero_periods(lang, title):
+    from app.services.report_faculty_load_pdf import TEXT
+    report = build(world(), export=True)
+    markup = service.pdf_html(report, lang)
+    assert title in markup and 'Physics' not in title
+    column = {'hi': 1, 'bn': 2}.get(lang, 0)
+    assert TEXT['unresolved'][column] in markup and TEXT['free'][column] in markup
+    assert TEXT['zero'][column].format(field=TEXT['periods'][column]) in markup
+    assert 'None' not in markup
+    for words in TEXT.values():
+        assert len(words) == 3 and all(words)

@@ -155,3 +155,11 @@ def test_with_mappings_filter_includes_complete_and_partial_across_export_pages(
     assert book.active.max_row > 1
     assert build(db, status='all')['courses']['total'] == 3
     assert build(db, status='with_matrix', search='not-found')['courses']['total'] == 0
+
+
+def test_exact_course_link_filters_rows_and_export_without_changing_scope():
+    db=world();sid=str(db.database.subjectDetails.find_one({'subject_code':'S0'})['_id'])
+    data=build(db,course=sid)
+    assert data['courses']['total']==1 and data['courses']['items'][0]['id']==sid
+    assert data['summary']['total']==3
+    assert len(build(db,course=sid,export=True)['courses']['items'])==1

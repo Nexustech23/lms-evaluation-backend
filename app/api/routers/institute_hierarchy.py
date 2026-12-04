@@ -1537,10 +1537,14 @@ async def update_subject(
     update_fields["updated_at"] = datetime.now(timezone.utc)
     update_fields["updated_by"] = identity["user_id"]
 
-    result = await db["subjectDetails"].update_one(
-        {"_id": ObjectId(subject_id), "institute_id": ObjectId(institute_id), "is_deleted": False},
-        {"$set": update_fields},
-    )
+    if "co" in update_fields:
+        from app.services.co_register_maintenance import versioned_update
+        result = await versioned_update(db, ObjectId(institute_id), subject_id, update_fields, identity)
+    else:
+        result = await db["subjectDetails"].update_one(
+            {"_id": ObjectId(subject_id), "institute_id": ObjectId(institute_id), "is_deleted": False},
+            {"$set": update_fields},
+        )
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Subject not found")
 
