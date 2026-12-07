@@ -71,7 +71,8 @@ async def get_targets(db, institute_id: ObjectId) -> Dict[str, Dict[str, Any]]:
 
 async def set_target(db, institute_id: ObjectId, user: Dict[str, Any], kpi: str, value: float,
                      review_by: Optional[str] = None) -> Dict[str, Any]:
-    if kpi not in KPI_BY_KEY:
+    # PSO has its own report target; it is not an extra committee-scorecard measure.
+    if kpi not in KPI_BY_KEY and kpi not in ('pso_attainment', 'indirect_po_attainment', 'final_po_attainment'):
         raise HTTPException(status_code=400, detail="Unknown measure")
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
         raise HTTPException(status_code=400, detail="A target is a percentage between 0 and 100")

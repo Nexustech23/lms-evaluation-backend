@@ -134,8 +134,9 @@ async def load_scope(db, institute_id: ObjectId, programme: Optional[str] = None
         raise HTTPException(status_code=400, detail="Invalid semester")
 
     # -- what the screen can filter by
-    programmes = [p async for p in db["programmeDetails"].find({"institute_id": institute_id})]
-    batches = [b async for b in db["batchDetails"].find({"institute_id": institute_id}) if not b.get("deleted")]
+    active_query = {"institute_id": institute_id, "is_deleted": {"$ne": True}, "deleted": {"$ne": True}}
+    programmes = [p async for p in db["programmeDetails"].find(active_query)]
+    batches = [b async for b in db["batchDetails"].find(active_query)]
     if batch_id and batch_id not in _ids(batches):
         raise HTTPException(status_code=404, detail="Batch not found")
     batch_by_id = {b["_id"]: b for b in batches}
@@ -147,7 +148,7 @@ async def load_scope(db, institute_id: ObjectId, programme: Optional[str] = None
     scoped_batch_ids: Optional[Set[Any]] = set(_ids(scoped_batches)) if (programme_id or batch_id) else None
 
     # -- transcripts in scope (results that need regenerating are left out)
-    transcript_query = {"institute_id": institute_id}
+    transcript_query = dict(active_query)
     projection = None
     if transcript_metadata_only:
         if scoped_batch_ids is not None: transcript_query['batch_id'] = {'$in': list(scoped_batch_ids)}
@@ -173,11 +174,11 @@ async def load_scope(db, institute_id: ObjectId, programme: Optional[str] = None
                 and (not programme_id or s.get("programme_id") == programme_id)
                 and (not batch_id or s.get("batch_id") == batch_id)]
     subject_ids = _ids(subjects)
-    exams = ([e async for e in db["newsavedDocs"].find({"subject_id": {"$in": subject_ids}})
+    exams = ([e async for e in db["newsavedDocs"].find({"subject_id": {"$in": subject_ids}, "is_deleted": {"$ne": True}, "deleted": {"$ne": True}})
               if not e.get("is_archived") and (semester is None or e.get("semester") == semester)]
              if with_exams and subject_ids else [])
     exam_ids = _ids(exams)
-    answers = [a async for a in db["answerDetails"].find({"exam_id": {"$in": exam_ids}})] if exam_ids else []
+    answers = [a async for a in db["answerDetails"].find({"exam_id": {"$in": exam_ids}, "is_deleted": {"$ne": True}, "deleted": {"$ne": True}})] if exam_ids else []
     pending_answers = sum(1 for a in answers if pending_review(a))
 
     return {
