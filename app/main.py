@@ -44,6 +44,10 @@ from app.api.routers import (
     reports_curriculum_structure,
     reports_consolidated_co,
     reports_direct_po,
+    reports_pso_attainment,
+    reports_indirect_po,
+    reports_final_po,
+    reports_faculty_performance,
     reports_faculty_load,
     reports_course_pass,
     reports_exports,
@@ -231,6 +235,10 @@ app.include_router(reports_credit_distribution.router)
 app.include_router(reports_curriculum_structure.router)
 app.include_router(reports_consolidated_co.router)
 app.include_router(reports_direct_po.router)
+app.include_router(reports_pso_attainment.router)
+app.include_router(reports_indirect_po.router)
+app.include_router(reports_final_po.router)
+app.include_router(reports_faculty_performance.router)
 app.include_router(reports_faculty_load.router)
 app.include_router(reports_course_pass.router)
 app.include_router(reports_exports.router)

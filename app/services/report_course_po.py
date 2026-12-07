@@ -28,7 +28,7 @@ def valid_weight(value):
     return isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value) and 0 <= value <= 3
 
 
-def course_matrix(course, raw, columns, po_state):
+def course_matrix(course, raw, columns, po_state, *, family='PO'):
     has_matrix = bool(raw)
     issues = set()
     if course['status'] != 'documented':
@@ -61,7 +61,7 @@ def course_matrix(course, raw, columns, po_state):
         row, duplicated = {}, set()
         for po, value in mapping.items():
             po = normal_code(str(po))
-            if po.startswith('PSO'):
+            if family == 'PO' and po.startswith('PSO') or family == 'PSO' and not po.startswith('PSO'):
                 continue
             observed.add(po)
             if po not in declared:

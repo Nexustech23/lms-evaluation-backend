@@ -48,7 +48,7 @@ async def active_build(db, institute_id, scope_key, report_type="attainment"):
 
 async def request_build(db, institute_id, programme=None, batch=None, semester=None, automatic=False, requested_revision=None, report_type="attainment"):
     from app.services.reports_attainment_runs import scope_key
-    if report_type not in ('attainment', 'consolidated-co', 'direct-po'):
+    if report_type not in ('attainment', 'consolidated-co', 'direct-po', 'pso-attainment', 'indirect-po', 'final-po', 'faculty-performance'):
         from app.services.report_views import require_enabled
         require_enabled(report_type)
     for value in (programme, batch):
@@ -191,6 +191,22 @@ async def run_attainment_build(ctx, job_id):
         await transaction(db, publish)
 
     async def calculate():
+        if job.get('report_type') == 'faculty-performance':
+            from app.services import report_faculty_performance
+            await report_faculty_performance.calculate(db, job, expected_revision, commit)
+            return
+        if job.get('report_type') == 'final-po':
+            from app.services import report_final_po
+            await report_final_po.calculate(db, job, expected_revision, commit)
+            return
+        if job.get('report_type') == 'indirect-po':
+            from app.services import report_indirect_po
+            await report_indirect_po.calculate(db, job, expected_revision, commit)
+            return
+        if job.get('report_type') == 'pso-attainment':
+            from app.services import report_pso_attainment
+            await report_pso_attainment.calculate(db, job, expected_revision, commit)
+            return
         if job.get('report_type') == 'direct-po':
             from app.services import report_direct_po
             await report_direct_po.calculate(db, job, expected_revision, commit)

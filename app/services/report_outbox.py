@@ -11,7 +11,8 @@ from app.core.diagnostics import event as diagnostic_event
 WATCHED = frozenset({'users', 'studentDetails', 'facultyDetails', 'instituteDetails',
     'schoolDetails', 'programmeDetails', 'departmentDetails', 'batchDetails', 'subjectDetails',
     'newsavedDocs', 'answerDetails', 'evaluationDetails', 'academic_transcripts',
-    'StudentSubjectRelationModel', 'schoolGradings', 'relativeGradings', 'reportTargets'})
+    'StudentSubjectRelationModel', 'schoolGradings', 'relativeGradings', 'reportTargets',
+    'indirectSurveys', 'indirectSurveyResponses', 'finalPoPolicies', 'facultyTeachingFeedback'})
 IGNORED = frozenset({'password', 'password_hash', 'last_login', 'last_seen', 'updated_at',
     'text', 'extracted_text', 'extractedText', 'raw_text', 'ocr_text', 'raw_response', 'raw_provider_response',
     'feedback', 'reasoning', 'improvement_suggestions', 'extracted_answers', 'file_bytes', 'pdf_bytes'})
