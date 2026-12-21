@@ -17,9 +17,20 @@ from app.services import report_store
 from app.services.result_revision import transaction
 
 QUEUE = 'arq:reports'
+SOURCE_KINDS = frozenset(('attainment', 'consolidated-co', 'direct-po', 'pso-attainment',
+                          'indirect-po', 'final-po', 'faculty-performance'))
+AUTOMATIC_RETRY_SECONDS = 300
 MAX_ATTEMPTS = 3
 LEASE_SECONDS = 90
 HEARTBEAT_SECONDS = 15
+# While records keep changing (for example during exam marking) a build waits for a quiet moment,
+# but never longer than MAX_QUIET_WAIT after it was requested.
+QUIET_SECONDS = 20
+MAX_QUIET_WAIT = 120
+# After this many restarts caused by changed records, or this long after the request, the build
+# publishes anyway. The copy keeps the revision it started from, so it is shown as not up to date.
+TOLERATE_AFTER_RESTARTS = 2
+TOLERATE_AFTER_SECONDS = 600
 
 
 class LeaseLost(Exception):
@@ -27,6 +38,37 @@ class LeaseLost(Exception):
 
 
 def now(): return datetime.now(timezone.utc)
+
+
+def aware(value):
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+def waited_seconds(job):
+    return (now() - aware(job['created_at'])).total_seconds()
+
+
+def tolerates_changes(job):
+    return job.get('source_restarts', 0) >= TOLERATE_AFTER_RESTARTS or waited_seconds(job) >= TOLERATE_AFTER_SECONDS
+
+
+async def quiet_wait(db, job):
+    """Requeue without using an attempt while the institute's records changed in the last few seconds."""
+    if waited_seconds(job) >= MAX_QUIET_WAIT:
+        return False
+    source = await db['report_source_revisions'].find_one({'_id': job['institute_id']}, {'changed_at': 1})
+    changed = (source or {}).get('changed_at')
+    if not changed:
+        return False
+    until = aware(changed) + timedelta(seconds=QUIET_SECONDS)
+    if until <= now():
+        return False
+    result = await collection(db).update_one(ownership(job), {
+        '$set': {'state': 'queued', 'next_attempt_at': until, 'progress': {'state': 'waiting_for_quiet'}},
+        '$inc': {'attempts': -1, 'quiet_waits': 1}, '$unset': {'lease_token': '', 'lease_until': ''}})
+    if result.matched_count == 1:
+        event('report.build.quiet_wait', job_id=job['_id'])
+    return True
 
 
 def collection(db):
@@ -48,7 +90,7 @@ async def active_build(db, institute_id, scope_key, report_type="attainment"):
 
 async def request_build(db, institute_id, programme=None, batch=None, semester=None, automatic=False, requested_revision=None, report_type="attainment"):
     from app.services.reports_attainment_runs import scope_key
-    if report_type not in ('attainment', 'consolidated-co', 'direct-po', 'pso-attainment', 'indirect-po', 'final-po', 'faculty-performance'):
+    if report_type not in SOURCE_KINDS:
         from app.services.report_views import require_enabled
         require_enabled(report_type)
     for value in (programme, batch):
@@ -98,6 +140,8 @@ def public_status(job):
 
 async def dispatch(job, pool=None):
     """Transport failure cannot lose a MongoDB job. Recovery dispatches it again."""
+    if settings.REPORT_QUEUE_TRANSPORT == 'mongo':
+        return  # The dedicated Mongo worker claims the durable job directly.
     from arq import create_pool
     from arq.connections import RedisSettings
     owned = pool is None
@@ -129,8 +173,13 @@ async def recover_reports(ctx):
         await report_outbox.dispatch_outbox(ctx)
     except Exception as exc:
         event('report.outbox.recovery_deferred', error_type=type(exc).__name__)
-    report_reconcile.kick(ctx)
-    jobs = await collection(ctx['db']).find(due_query()).to_list(length=100)
+    await repair_stale_sources(ctx)
+    if not ctx.get('institute_id'):
+        report_reconcile.kick(ctx)
+    query = due_query()
+    if ctx.get('institute_id'):
+        query['institute_id'] = str(ctx['institute_id'])
+    jobs = await collection(ctx['db']).find(query).to_list(length=100)
     for job in jobs:
         await dispatch(job, ctx['redis'])
 
@@ -174,13 +223,18 @@ async def run_attainment_build(ctx, job_id):
         return
     await db['report_source_revisions'].update_one({'_id': job['institute_id']},
         {'$setOnInsert': {'revision': 0}}, upsert=True)
+    if await quiet_wait(db, job):
+        return
     expected_revision = await report_outbox.revision(db, job['institute_id'])
-    await collection(db).update_one(ownership(job), {'$set': {'input_revision': expected_revision}})
-    event('report.build.started', job_id=job_id, attempt=job['attempts'])
+    tolerant = tolerates_changes(job)
+    job['tolerate_changes'] = tolerant
+    await collection(db).update_one(ownership(job), {'$set': {'input_revision': expected_revision, 'tolerate_changes': tolerant}})
+    event('report.build.started', job_id=job_id, attempt=job['attempts'], tolerate_changes=tolerant)
 
     async def commit(advance, report):
         async def publish(session):
-            await report_outbox.fence(db, job['institute_id'], expected_revision, session)
+            # A tolerant build still records expected_revision on its copy, so readers see it as older.
+            await report_outbox.fence(db, job['institute_id'], None if tolerant else expected_revision, session)
             result = await collection(db).update_one(ownership(job), {'$set': {
                 'state': 'complete', 'report_id': report['report_id'], 'finished_at': now()},
                 '$unset': {'active_key': '', 'lease_token': '', 'lease_until': ''}}, session=session)
@@ -264,6 +318,7 @@ async def run_attainment_build(ctx, job_id):
             update['$set']['next_attempt_at'] = now() + timedelta(seconds=5)
         if terminal:
             update['$unset']['active_key'] = ''
+            update['$set']['finished_at'] = now()
         # A lost owner must not modify the replacement owner's job.
         await collection(db).update_one(ownership(job), update)
         event('report.build.retry' if not terminal else 'report.build.failed',
@@ -272,3 +327,65 @@ async def run_attainment_build(ctx, job_id):
         for task in tasks:
             if not task.done(): task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def ensure_refresh(db, institute_id, programme=None, batch=None, semester=None,
+                         *, report_type, revision):
+    """Coalesced read-side repair, including a bounded retry of terminal jobs.
+
+    No report calculation runs on the HTTP request. A failed revision is retried
+    at most once per cooldown; unavailable transport leaves one durable job.
+    """
+    from app.services.reports_attainment_runs import scope_key
+    key = scope_key(institute_id, programme, batch, semester)
+    active = await active_build(db, institute_id, key, report_type)
+    if active:
+        return active
+    previous = await collection(db).find_one({'institute_id': str(institute_id),
+        'scope_key': key, 'report_type': report_type}, sort=[('created_at', -1)])
+    if previous and previous['state'] == 'failed' and previous.get('input_revision') == revision:
+        stamp = previous.get('finished_at') or previous.get('created_at')
+        if stamp and (now() - aware(stamp)).total_seconds() < AUTOMATIC_RETRY_SECONDS:
+            return previous
+    job = await request_build(db, institute_id, programme, batch, semester,
+                              automatic=True, requested_revision=revision, report_type=report_type)
+    await dispatch(job)
+    return job
+
+
+async def repair_stale_sources(ctx):
+    """Bounded recovery even when an outbox event was consumed before a failure.
+
+    Revision comparisons and the cooldown avoid busy rebuild loops. This runs
+    independently of a user keeping the report page open.
+    """
+    if time.monotonic() - ctx.get('report_repair_started', -60) < 60:
+        return
+    ctx['report_repair_started'] = time.monotonic()
+    kinds = set(SOURCE_KINDS)
+    if settings.REPORT_VIEWS_ENABLED:
+        from app.services.report_views import KINDS
+        kinds.update(KINDS)
+    query = {'report_type': {'$in': sorted(kinds)}, 'retired': {'$ne': True}}
+    if ctx.get('institute_id'):
+        query['institute_id'] = str(ctx['institute_id'])
+    if ctx.get('report_repair_cursor'):
+        query['_id'] = {'$gt': ctx['report_repair_cursor']}
+    db = ctx['db']
+    heads = await db['report_heads'].find(query).sort('_id', 1).to_list(100)
+    ctx['report_repair_cursor'] = heads[-1]['_id'] if len(heads) == 100 else None
+    owners = list({h['institute_id'] for h in heads})
+    revisions = {r['_id']: r.get('revision', 0) for r in await db['report_source_revisions'].find(
+        {'_id': {'$in': owners}}).to_list(len(owners))} if owners else {}
+    for head in heads:
+        revision = revisions.get(head['institute_id'], 0)
+        if head.get('source_revision') is not None and head['source_revision'] >= revision:
+            continue
+        scope = head.get('requested_scope')
+        if scope is None:
+            continue  # Outbox replay recovers the original legacy selection.
+        try:
+            await ensure_refresh(db, head['institute_id'], **scope,
+                report_type=head.get('report_type', 'attainment'), revision=revision)
+        except Exception as exc:
+            event('report.repair.deferred', error_type=type(exc).__name__)

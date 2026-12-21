@@ -43,6 +43,13 @@ from app.api.routers import (
     reports_credit_distribution,
     reports_curriculum_structure,
     reports_consolidated_co,
+    student_projects,
+    graduation_success,
+    semester_comparison,
+    outcome_heatmap,
+    outcome_trends,
+    question_paper_quality,
+    academic_performance_index,
     reports_direct_po,
     reports_pso_attainment,
     reports_indirect_po,
@@ -52,6 +59,7 @@ from app.api.routers import (
     reports_course_pass,
     reports_exports,
     reports_packs,
+    reports_email,
     roadmap,
     roles,
     school_grading,
@@ -113,6 +121,8 @@ async def lifespan(app: FastAPI):
         await ensure_report_store_indexes(get_database())
         await ensure_report_job_indexes(get_database())
         await ensure_report_outbox_indexes(get_database())
+        await student_projects.service.ensure_indexes(get_database())
+        await outcome_trends.service.ensure_indexes(get_database())
         connect_to_redis()
         await connect_to_queue()
     usage_reconciler = asyncio.create_task(usage_reconciliation_loop(get_database()))
@@ -234,6 +244,13 @@ app.include_router(reports_course_po.router)
 app.include_router(reports_credit_distribution.router)
 app.include_router(reports_curriculum_structure.router)
 app.include_router(reports_consolidated_co.router)
+app.include_router(student_projects.router)
+app.include_router(graduation_success.router)
+app.include_router(semester_comparison.router)
+app.include_router(outcome_heatmap.router)
+app.include_router(outcome_trends.router)
+app.include_router(question_paper_quality.router)
+app.include_router(academic_performance_index.router)
 app.include_router(reports_direct_po.router)
 app.include_router(reports_pso_attainment.router)
 app.include_router(reports_indirect_po.router)
@@ -243,6 +260,7 @@ app.include_router(reports_faculty_load.router)
 app.include_router(reports_course_pass.router)
 app.include_router(reports_exports.router)
 app.include_router(reports_packs.router)
+app.include_router(reports_email.router)
 app.include_router(reports_packs.public_router)
 app.include_router(reports_by_view.router)
 app.include_router(transcripts.router)

@@ -328,6 +328,43 @@ async def get_all_folders(
 # =====================================================
 # COMBINED CO ANALYSIS BY SUBJECT
 # =====================================================
+# Answer sheets store CO marks in more than one shape: AI marking writes "cos" with "final_co_marks"/"ai_marks";
+# marks entered by hand or imported from Excel write "co_marks" with "obtained_marks". Read every shape, in the same
+# order the consolidated CO report uses, so both reports count the same marks.
+_QUESTION_KEYS = ("questionwise_marking", "questions", "questionDetails", "question_details")
+_CO_KEYS = ("co_marks", "cos", "co_details", "coDetails", "course_outcomes")
+_OBTAINED_KEYS = ("final_co_marks", "ai_marks", "obtained_marks", "obtainedMarks", "final_marks", "marks")
+_MAX_KEYS = ("max_marks", "maxMarks", "maximum_marks")
+
+
+def _first_list(doc, keys):
+    for key in keys:
+        value = doc.get(key)
+        if isinstance(value, list) and value:
+            return value
+    return []
+
+
+def _questions(answer):
+    return [q for q in _first_list(answer, _QUESTION_KEYS) if isinstance(q, dict)]
+
+
+def _co_entries(question):
+    return [c for c in _first_list(question, _CO_KEYS) if isinstance(c, dict)]
+
+
+def _number(entry, keys):
+    """The first usable number among keys; 0 when none is recorded (as this endpoint always returned)."""
+    for key in keys:
+        value = entry.get(key)
+        if isinstance(value, bool) or value is None:
+            continue
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            continue
+    return 0.0
+
 
 @router.get("/combinedCO/{subject_id}")
 async def get_combinedco_using_subjectid(
@@ -336,7 +373,8 @@ async def get_combinedco_using_subjectid(
     db: AsyncIOMotorDatabase = Depends(get_database),
 ):
     subject = await require_subject_report_access(identity, db, subject_id)
-    exams = [e async for e in db["newsavedDocs"].find({"subject_id": subject["_id"]})]
+    active = {"is_deleted": {"$ne": True}, "deleted": {"$ne": True}}
+    exams = [e async for e in db["newsavedDocs"].find({"subject_id": subject["_id"], **active})]
     if not exams:
         raise HTTPException(status_code=404, detail="No exams found for this subject")
 
@@ -344,23 +382,20 @@ async def get_combinedco_using_subjectid(
     for exam in exams:
         exam_id = exam["_id"]
         weightage = exam.get("weightage", 0)
-        answers = [a async for a in db["answerDetails"].find({"exam_id": exam_id})]
+        answers = [a async for a in db["answerDetails"].find({"exam_id": exam_id, **active})]
         if not answers:
             continue
 
         students_list = []
         for answer in answers:
             student_questions = []
-            for q in answer.get("questionwise_marking", []):
+            for q in _questions(answer):
                 cos_list = []
-                for c in q.get("cos", []):
-                    obtained = c.get("final_co_marks")
-                    if obtained is None:
-                        obtained = c.get("ai_marks", 0)
+                for c in _co_entries(q):
                     cos_list.append({
                         "co_code": c.get("co_code"),
-                        "obtained_marks": round(float(obtained or 0), 2),
-                        "max_marks": round(float(c.get("max_marks", 0)), 2),
+                        "obtained_marks": round(_number(c, _OBTAINED_KEYS), 2),
+                        "max_marks": round(_number(c, _MAX_KEYS), 2),
                     })
                 student_questions.append({"question_no": q.get("question_no"), "cos": cos_list})
 

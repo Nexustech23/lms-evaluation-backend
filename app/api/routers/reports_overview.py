@@ -25,7 +25,8 @@ from app.services import reports_pdf
 from app.services.pdf_render import render_html_to_pdf
 from app.services.reports_data_check import build_data_check
 from app.services.reports_overview import BACKLOG_LABELS, build_overview, institute_name_of
-from app.services.reports_result_analysis import build_result_analysis, build_workbook
+from app.services import reports_result_analysis as result_analysis
+from app.services.reports_result_analysis import build_workbook
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -146,7 +147,7 @@ async def reports_result_analysis(
     identity: dict = Depends(get_current_identity),
     db: AsyncIOMotorDatabase = Depends(get_database),
 ):
-    return await build_result_analysis(db, await _admin_institute(identity, db), programme, batch, semester)
+    return await result_analysis.read(db, await _admin_institute(identity, db), programme, batch, semester)
 
 
 @router.get("/reports/result-analysis/export")
@@ -154,12 +155,14 @@ async def reports_result_analysis_export(
     programme: Optional[str] = Query(None),
     batch: Optional[str] = Query(None),
     semester: Optional[int] = Query(None, ge=1, le=20),
+    report_id: Optional[str] = None,
     identity: dict = Depends(get_current_identity),
     db: AsyncIOMotorDatabase = Depends(get_database),
 ):
     user, institute_id = await _admin(identity, db)
-    report = await build_result_analysis(db, institute_id, programme, batch, semester)
-    content = build_workbook(report, report["stamp"].get("institute") or "-", user.get("fullName") or "-")
+    report = await result_analysis.read(db, institute_id, programme, batch, semester, report_id)
+    content = await asyncio.to_thread(build_workbook, report, report["stamp"].get("institute") or "-",
+                                      user.get("fullName") or "-")
     name = f"result-analysis-{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.xlsx"
     return Response(content=content, media_type=XLSX, headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
@@ -332,11 +335,12 @@ async def reports_result_analysis_pdf(
     programme: Optional[str] = Query(None),
     batch: Optional[str] = Query(None),
     semester: Optional[int] = Query(None, ge=1, le=20),
+    report_id: Optional[str] = None,
     identity: dict = Depends(get_current_identity),
     db: AsyncIOMotorDatabase = Depends(get_database),
 ):
     user, institute_id = await _admin(identity, db)
-    report = await build_result_analysis(db, institute_id, programme, batch, semester)
+    report = await result_analysis.read(db, institute_id, programme, batch, semester, report_id)
     name = user.get("fullName") or "-"
     return await _pdf(reports_pdf.result_analysis_html(report, name, name), "result-analysis", report)
 

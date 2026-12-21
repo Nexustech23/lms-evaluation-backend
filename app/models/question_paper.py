@@ -1,6 +1,8 @@
 from datetime import datetime, timezone
 from typing import Any, Dict
 from bson import ObjectId
+from app.services.paper_quality_metadata import normalize as quality_metadata
+from app.services.paper_quality_metadata import content_hash
 
 # Field shape confirmed against create_question_paper_controller /
 # update_question_paper_controller / serialize_question_paper in Flask.
@@ -65,11 +67,18 @@ def build_create_document(data: Dict[str, Any], faculty_id: ObjectId, created_by
         if value:
             doc[db_field] = value
 
+    if data.get('qualityMetadata') is not None:
+        doc['quality_metadata'] = quality_metadata(data['qualityMetadata'])
+        if doc['quality_metadata']['content_hash']==content_hash(data.get('_qualityOriginalContent',data.get('editorContent'))):
+            doc['quality_metadata']['content_hash']=content_hash(data.get('editorContent'))
+
     return doc
 
 
 def build_update_fields(data: Dict[str, Any], updated_by: ObjectId) -> Dict[str, Any]:
     update_fields: Dict[str, Any] = {"updated_at": datetime.now(timezone.utc), "updated_by": updated_by}
+    if 'qualityMetadata' in data:
+        update_fields['quality_metadata'] = quality_metadata(data['qualityMetadata'])
 
     if "editorContent" in data:
         update_fields["editor_content"] = data["editorContent"]
@@ -105,6 +114,7 @@ def serialize_question_paper(doc: Dict[str, Any]) -> Dict[str, Any] | None:
         "questionPaperUrl": doc.get("question_paper_url"),
         "questionPaperFileId": doc.get("question_paper_file_id"),
         "editorContent": doc.get("editor_content"),
+        "qualityMetadata": doc.get("quality_metadata"),
         "examType": doc.get("exam_type"),
         "academicYear": doc.get("academic_year"),
         "semester": doc.get("semester"),

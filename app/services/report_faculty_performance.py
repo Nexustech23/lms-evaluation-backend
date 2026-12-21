@@ -45,7 +45,7 @@ def compose(load,passed):
             'pass_pct':round(p/n*100,1) if n else None,'partial':len(visible)!=len(evidence),
             'feedback_score':None,'feedback_state':'not_collected'})
     return {**{k:load[k] for k in ('institute','filters','scope','scope_labels')},
-        'generated_at':datetime.now(timezone.utc).isoformat(),'rules':'faculty-performance-v1','method':METHOD,
+        'generated_at':datetime.now(timezone.utc).isoformat(),'rules':'faculty-performance-v2','method':METHOD,
         'faculty':rows,'allocation_gaps':{'unassigned':load['summary']['unassigned'],'unresolved':load['summary']['unresolved']},
         'unresolved_transcript_entries':passed['unresolved_entries'] if passed else 0,
         'result_method':results.NOTE,'feedback_state':'not_collected'}
@@ -68,7 +68,13 @@ async def calculate(db,job,revision,commit):
 
 
 async def read(db,institute,programme=None,batch=None,semester=None,report_id=None,rebuild=False):
-    return await saved.read(db,institute,programme,batch,semester,report_id,rebuild,kind=KIND)
+    result=await saved.read(db,institute,programme,batch,semester,report_id,rebuild,kind=KIND)
+    if not report_id and result.get('data') and result['data'].get('rules')!='faculty-performance-v2':
+        from app.services import report_outbox
+        job=await report_jobs.ensure_refresh(db,institute,programme,batch,semester,report_type=KIND,
+                                             revision=await report_outbox.revision(db,institute))
+        result.update(stale=True,state='failed' if job['state']=='failed' else 'updating',job=report_jobs.public_status(job))
+    return result
 
 
 def view(report,period=None,search='',page=1,export=False):
@@ -76,6 +82,8 @@ def view(report,period=None,search='',page=1,export=False):
     rows=[r for r in report['faculty'] if not search.strip() or search.strip().casefold() in ' '.join([r['name'],r['employee_code'],*[c['name'] for c in r['courses']]]).casefold()]
     pages=max(1,(len(rows)+7)//8);page=min(page,pages)
     return {**{k:v for k,v in report.items() if k!='faculty'},'selection':{'search':search},
+        'comparison':[{**{k:r.get(k) for k in ('id','name','employee_code','allocated','available','pass_pct','feedback_score','feedback_courses','partial','review')},
+                       'page':i//8+1} for i,r in enumerate(rows)],
         'summary':{'faculty':len(rows),'allocated':sum(r['allocated'] for r in rows),'available':sum(r['available'] for r in rows),
                    'attention':sum(r['partial'] or r['review']>0 for r in rows)},
         'faculty':{'items':rows if export else rows[(page-1)*8:page*8],'total':len(rows),'page':page,'pages':pages}}
