@@ -163,3 +163,18 @@ def test_exact_course_link_filters_rows_and_export_without_changing_scope():
     assert data['courses']['total']==1 and data['courses']['items'][0]['id']==sid
     assert data['summary']['total']==3
     assert len(build(db,course=sid,export=True)['courses']['items'])==1
+
+
+
+def test_pso_view_shows_pso_columns_only_and_po_stays_the_default():
+    db = world()
+    db.database.programmeDetails.update_one({'_id': P}, {'$set': {'pso': [{'pso_code': 'PSO1', 'description': 'Data products'}]}})
+    po, pso = build(db, status='all'), build(db, status='all', family='PSO')
+    assert [c['code'] for c in po['groups'][0]['columns']] == ['PO1', 'PO2'] and po['selection']['family'] == 'PO'
+    assert [c['code'] for c in pso['groups'][0]['columns']] == ['PSO1'] and pso['selection']['family'] == 'PSO'
+    assert pso['groups'][0]['columns'][0]['statement'] == 'Data products' and 'PSO columns' in pso['note']
+    row = next(r for r in pso['courses']['items'] if r['code'] == 'S0')
+    assert row['cells']['PSO1']['mean'] == 3 and row['co_rows'][0]['weights'] == {'PSO1': 3}
+    with pytest.raises(HTTPException) as error:
+        build(db, family='XYZ')
+    assert error.value.status_code == 400

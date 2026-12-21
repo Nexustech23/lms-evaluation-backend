@@ -22,6 +22,7 @@ ISSUES = {'co_definitions': 'Missing, duplicate or incomplete CO definitions', '
           'invalid_matrix': 'Invalid matrix structure', 'unlisted_co': 'Matrix references an unlisted CO',
           'unlisted_po': 'Matrix references an unlisted PO', 'invalid_weight': 'Invalid mapping weight (expected 0-3)',
           'duplicate_code': 'Duplicate matrix code', 'missing_pairs': 'Some CO-PO pairs are not recorded', 'missing_matrix': 'No matrix saved'}
+PSO_NOTE = NOTE.replace('Programmes have separate PO columns; PSOs are excluded.', 'Programmes have separate PSO columns; POs are shown in the PO view.')
 
 
 def valid_weight(value):
@@ -95,7 +96,9 @@ def course_matrix(course, raw, columns, po_state, *, family='PO'):
 
 
 async def build(db, institute_id, programme=None, department=None, batch=None, semester=None,
-                search='', status='all', page=1, page_size=25, export=False, course=None):
+                search='', status='all', page=1, page_size=25, export=False, course=None, family='PO'):
+    if family not in ('PO', 'PSO'):
+        raise HTTPException(400, 'Choose PO or PSO')
     if status not in ('all', 'with_matrix', 'recorded', 'partial', 'missing'):
         raise HTTPException(400, 'Invalid mapping status')
     if page < 1 or not 1 <= page_size <= 100:
@@ -109,29 +112,29 @@ async def build(db, institute_id, programme=None, department=None, batch=None, s
     pids = [ObjectId(c['programme_id']) for c in courses if c['programme_id'] and ObjectId.is_valid(c['programme_id'])]
     matrices, programmes = await asyncio.gather(
         db['subjectDetails'].find({'institute_id': institute_id, '_id': {'$in': ids}}, {'co_po_matrix': 1}).to_list(None),
-        db['programmeDetails'].find({'institute_id': institute_id, '_id': {'$in': pids}}, {'po': 1}).to_list(None))
+        db['programmeDetails'].find({'institute_id': institute_id, '_id': {'$in': pids}}, {'po': 1, 'pso': 1}).to_list(None))
     matrices = {str(m['_id']): m.get('co_po_matrix') for m in matrices}
     programmes = {str(p['_id']): p for p in programmes}
     groups = {}
     for course in courses:
         pid = course['programme_id'] or 'unassigned'
         if pid not in groups:
-            family, states = definitions(programmes.get(pid, {}))
+            outcomes, states = definitions(programmes.get(pid, {}))
             columns = {normal_code(p['code']): {'code': normal_code(p['code']), 'statement': p['statement'], 'declared': True}
-                       for p in family['PO'] if p['code']}
-            groups[pid] = {'id': pid, 'name': course['programme'], 'columns': columns, 'po_state': states['PO']}
+                       for p in outcomes[family] if p['code']}
+            groups[pid] = {'id': pid, 'name': course['programme'], 'columns': columns, 'po_state': states[family]}
         matrix = matrices.get(course['id'])
         if isinstance(matrix, dict):
             for mapping in matrix.values():
                 if isinstance(mapping, dict):
                     for key in mapping:
                         code = normal_code(str(key))
-                        if not code.startswith('PSO'):
+                        if code.startswith('PSO') == (family == 'PSO'):
                             groups[pid]['columns'].setdefault(code, {'code': code, 'statement': '', 'declared': False})
     for group in groups.values():
         group['columns'] = sorted(group['columns'].values(), key=lambda c: (len(c['code']), c['code']))
     rows = [course_matrix(c, matrices.get(c['id']), groups[c['programme_id'] or 'unassigned']['columns'],
-                          groups[c['programme_id'] or 'unassigned']['po_state']) for c in courses]
+                          groups[c['programme_id'] or 'unassigned']['po_state'], family=family) for c in courses]
     coverage = []
     for group in groups.values():
         members = [r for r in rows if (r['programme_id'] or 'unassigned') == group['id']]
@@ -144,7 +147,7 @@ async def build(db, institute_id, programme=None, department=None, batch=None, s
     pages = max(1, (total + page_size - 1) // page_size)
     page = min(page, pages)
     return {**{key: base[key] for key in ('institute', 'generated_at', 'scope', 'scope_labels', 'filters')},
-        'selection': {'search': search.strip(), 'status': status, 'course':selected_course}, 'note': NOTE,
+        'selection': {'search': search.strip(), 'status': status, 'course':selected_course, 'family': family}, 'note': NOTE if family == 'PO' else PSO_NOTE,
         'summary': {'total': len(rows), 'with_matrix': sum(r['has_matrix'] for r in rows),
                     'missing': sum(r['status'] == 'missing' for r in rows), 'partial': sum(r['status'] == 'partial' for r in rows)},
         'groups': [{k: v for k, v in g.items() if k != 'po_state'} for g in groups.values()], 'coverage': coverage,
