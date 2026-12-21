@@ -2,11 +2,13 @@
 
 Project results are separate from exam/transcript marks: no silent double counting.
 """
+import asyncio
 import hashlib
 import html
 import io
 import json
 import math
+from collections import Counter
 from datetime import date, datetime, timezone
 from typing import Literal
 
@@ -111,9 +113,14 @@ async def courses(db,identity):
     rows=await db['subjectDetails'].find(query,{'subject_name':1,'subject_code':1,'semester':1,'batch_id':1,'department_id':1}).sort('subject_name',1).to_list(1001)
     if len(rows)>1000:raise HTTPException(400,'More than 1000 course offerings; narrow your faculty assignment before using this register')
     refs=[r.get('batch_id') for r in rows if r.get('batch_id')]
-    batches={str(r['_id']):r.get('batch_name','') for r in await db['batchDetails'].find({'_id':{'$in':refs},'institute_id':institute['_id']},{'batch_name':1}).to_list(None)}
+    named,saved=await asyncio.gather(
+        db['batchDetails'].find({'_id':{'$in':refs},'institute_id':institute['_id']},{'batch_name':1}).to_list(None),
+        db[COLLECTION].find({'institute_id':institute['_id'],'subject_id':{'$in':[r['_id'] for r in rows]},'is_deleted':{'$ne':True}},{'subject_id':1}).to_list(None))
+    batches={str(r['_id']):r.get('batch_name','') for r in named}
+    # How many projects each offering has, so the page can open on one that has some.
+    counts=Counter(str(p['subject_id']) for p in saved)
     return [{'id':str(r['_id']),'name':r.get('subject_name') or 'Unnamed course','code':r.get('subject_code') or '',
-        'batch':batches.get(str(r.get('batch_id')),''),'semester':r.get('semester')} for r in rows]
+        'batch':batches.get(str(r.get('batch_id')),''),'semester':r.get('semester'),'projects':counts[str(r['_id'])]} for r in rows]
 
 
 async def context(db,identity,subject_id,session=None):
@@ -123,15 +130,17 @@ async def context(db,identity,subject_id,session=None):
     if not institute or institute_type_of(institute)!='college':raise HTTPException(403,'Available for college accounts')
     if identity.get('role')==3 and not await db['facultyDetails'].find_one({'user_id':oid(identity['user_id']),'institute_id':institute['_id'],**ACTIVE},session=session):
         raise HTTPException(403,'Active faculty access is required')
-    programme=await db['programmeDetails'].find_one({'_id':oid(subject.get('programme_id')),'institute_id':institute['_id'],**ACTIVE},session=session)
+    lookups=(lambda:db['programmeDetails'].find_one({'_id':oid(subject.get('programme_id')),'institute_id':institute['_id'],**ACTIVE},session=session),
+        lambda:db['StudentSubjectRelationModel'].find({'subject_id':{'$in':[subject['_id'],str(subject['_id'])]},**ACTIVE},session=session).to_list(3001),
+        lambda:db['facultyDetails'].find({'institute_id':institute['_id'],**ACTIVE},session=session).to_list(2001))
+    if session is None:programme,relations,faculty=await asyncio.gather(*(call() for call in lookups))
+    else:programme,relations,faculty=[await call() for call in lookups]   # one session cannot run queries side by side
     if not programme:raise HTTPException(404,'Programme not found')
-    relations=await db['StudentSubjectRelationModel'].find({'subject_id':{'$in':[subject['_id'],str(subject['_id'])]},**ACTIVE},session=session).to_list(3001)
     if len(relations)>3000:raise HTTPException(400,'Course roster exceeds the project register limit')
     refs=[oid(r['student_id']) for r in relations if ObjectId.is_valid(str(r.get('student_id')))]
     students=await db['studentDetails'].find({'_id':{'$in':refs},'institute_id':institute['_id'],'programme_id':subject['programme_id'],**ACTIVE},session=session).to_list(2001)
     students=[s for s in students if not subject.get('batch_id') or str(s.get('batch_id'))==str(subject['batch_id'])]
     if len(students)>2000:raise HTTPException(400,'Course roster exceeds the project register limit')
-    faculty=await db['facultyDetails'].find({'institute_id':institute['_id'],**ACTIVE},session=session).to_list(2001)
     if len(faculty)>2000:raise HTTPException(400,'Faculty list exceeds the project register limit')
     user_ids=[oid(r['user_id']) for r in students+faculty if ObjectId.is_valid(str(r.get('user_id')))]
     users={str(u['_id']):u for u in await db['users'].find({'_id':{'$in':user_ids},**ACTIVE},{'name':1,'fullName':1,'full_name':1},session=session).to_list(None)}

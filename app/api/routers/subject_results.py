@@ -59,9 +59,19 @@ def _natural_key(value: Any):
 # SUBJECT RESULTS
 # ============================================================
 
+# Everything the marks calculation reads from an answer sheet, without its question-by-question CO marks.
+_MARK_FIELDS = {key: 1 for key in (
+    "exam_id", "filename", "student_id", "total_final_marks", "total_ai_marks", "total_max_marks", "attendance_status",
+    "status_note", "evaluated_report_url", "reviewed_by_professor", "review_policy", "evaluation_status",
+    "questionwise_marking.flags")}
+_NOT_DELETED = {"is_deleted": {"$ne": True}, "deleted": {"$ne": True}}
+
+
 async def _get_subject_results(
-    db: AsyncIOMotorDatabase, subject_id: str, institute_id: ObjectId
+    db: AsyncIOMotorDatabase, subject_id: str, institute_id: ObjectId, with_co: bool = True
 ) -> Tuple[Dict[str, Any], int]:
+    """One course's results per student. with_co=False leaves out the per-CO summary and does not read the sheets'
+    question marks, for pages that only need totals. Deleted exams and sheets never count."""
     if not ObjectId.is_valid(subject_id):
         return {"error": "Invalid subject_id"}, 400
 
@@ -78,7 +88,7 @@ async def _get_subject_results(
         "credits": subject.get("credits", 0),
     }
 
-    exams = [e async for e in db["newsavedDocs"].find({"subject_id": ObjectId(subject_id)}).sort("exam_date", 1)]
+    exams = [e async for e in db["newsavedDocs"].find({"subject_id": ObjectId(subject_id), **_NOT_DELETED}).sort("exam_date", 1)]
     if not exams:
         return {
             "subject": subject_meta, "exams": [], "students": [],
@@ -104,7 +114,8 @@ async def _get_subject_results(
     weightage_by_exam = {em["exam_id"]: em["weightage_percent"] for em in exams_meta}
     exam_by_id = {str(e["_id"]): e for e in exams}
 
-    answers = [a async for a in db["answerDetails"].find({"exam_id": {"$in": exam_oids}})]
+    sheets = {"exam_id": {"$in": exam_oids}, **_NOT_DELETED}
+    answers = [a async for a in (db["answerDetails"].find(sheets) if with_co else db["answerDetails"].find(sheets, _MARK_FIELDS))]
 
     student_map: Dict[str, Dict[str, Any]] = {}
     # Per-student, per-CO running totals across every exam for this subject —
@@ -158,7 +169,7 @@ async def _get_subject_results(
             "reviewed_by_professor": ans.get("reviewed_by_professor", False),
         }
 
-        if not evaluated or attendance != "present":
+        if not with_co or not evaluated or attendance != "present":
             continue  # absent / malpractice students do not feed CO attainment
         co_totals = student_co_totals.setdefault(sid, {})
         for q in _normalise_answer(ans)["questions"]:
@@ -275,6 +286,42 @@ async def get_faculty_subject_result(
 # COMBINED RESULTS
 # ============================================================
 
+async def _saved_semester_results(db, institute_id: ObjectId, batch_id: ObjectId, semester: int) -> List[Dict[str, Any]]:
+    """The batch's saved transcripts for one semester as combined-result rows, with each student's own CGPA so far.
+
+    Used only when they are the whole, current picture: every active student of the batch has one, and none waits to be
+    regenerated after a marks change. Otherwise returns [], and the results are calculated from the answer sheets."""
+    records = [r async for r in db["academic_transcripts"].find(
+        {"institute_id": institute_id, "batch_id": batch_id, "semester_no": semester, **_NOT_DELETED})]
+    if not records or any(r.get("is_stale") or r.get("results_stale") or r.get("cgpa_stale") for r in records):
+        return []
+    students = [s async for s in db["studentDetails"].find(
+        {"institute_id": institute_id, "batch_id": batch_id, **_NOT_DELETED}, {"enrollment_no": 1, "is_active": 1})]
+    numbers = {s["_id"]: str(s.get("enrollment_no") or "").strip() for s in students}
+    enrolled = {numbers[s["_id"]] for s in students if s.get("is_active") is not False and numbers[s["_id"]]}
+    rows: Dict[str, Dict[str, Any]] = {}
+    for record in records:
+        sid = numbers.get(record.get("student_id")) or str(record.get("student_id") or "").strip()
+        if not sid or sid in rows:
+            return []                                   # unknown or duplicate student: calculate from the sheets instead
+        scores = {}
+        for subject in record.get("subjects") or []:
+            if isinstance(subject, dict) and subject.get("subject"):
+                scores[subject["subject"]] = {"marks": subject.get("marks"), "grade": subject.get("grade")}
+        rows[sid] = {
+            "student_id": sid, **{name: f"{score['marks']} ({score['grade']})" for name, score in scores.items()},
+            "subject_scores": scores, "overall_total": record.get("overall_total") or 0,
+            "total_credits": record.get("total_credits"), "total_credit_points": record.get("total_credit_points"),
+            "tgpa": record.get("tgpa", record.get("sgpa")), "cgpa": record.get("cgpa"), "result_source": "transcript",
+        }
+    if enrolled - set(rows):
+        return []                                       # someone has no saved result: never leave them out silently
+    combined = sorted(rows.values(), key=lambda row: row["overall_total"], reverse=True)
+    for index, row in enumerate(combined, start=1):
+        row["rank"] = index
+    return combined
+
+
 async def _get_combined_results(
     db: AsyncIOMotorDatabase, institute_id: ObjectId, batch_id: str, semester: str
 ) -> Tuple[Dict[str, Any], int]:
@@ -331,7 +378,13 @@ async def _get_combined_results(
 
         return {"success": True, "data": combined_result}, 200
 
-    # ── Source 2: exam-based aggregation, per-subject grading ──────────
+    # ── Source 2: the saved semester results (transcripts), when they are complete and up to date ──
+    if school_config is None:
+        saved = await _saved_semester_results(db, institute_id, ObjectId(batch_id), int(semester))
+        if saved:
+            return {"success": True, "data": saved, "source": "transcript"}, 200
+
+    # ── Source 3: exam-based aggregation, per-subject grading ──────────
     subjects = [
         s async for s in db["subjectDetails"].find({
             "batch_id": ObjectId(batch_id), "semester": int(semester),
@@ -341,17 +394,20 @@ async def _get_combined_results(
 
     total_semester_credits = sum((s.get("credits", 0) or 0) for s in subjects)
 
+    # The courses are independent, so they are worked out together rather than one after another.
     subject_results: Dict[str, Dict[str, Any]] = {}
-    for subject in subjects:
-        subject_id = str(subject["_id"])
-        result, code = await _get_subject_results(db, subject_id, institute_id)
+    outcomes = await asyncio.gather(*(_get_subject_results(db, str(s["_id"]), institute_id, with_co=False) for s in subjects))
+    for subject, (result, code) in zip(subjects, outcomes):
         if code == 409:
-            return result, code
+            return {"error": f"{subject.get('subject_name') or 'A course'}: {result.get('error')}"}, code
         if code == 200:
-            subject_results[subject_id] = result
+            subject_results[str(subject["_id"])] = result
 
-    if any(s.get("is_partial") for result in subject_results.values() for s in result["students"]):
-        return {"error": "Evaluation is pending. Complete all weighted exam results before publishing combined results"}, 409
+    waiting = [subject.get("subject_name") or "Unnamed course" for subject in subjects
+               if any(s.get("is_partial") for s in (subject_results.get(str(subject["_id"])) or {}).get("students", []))]
+    if waiting:
+        return {"error": "Evaluation is pending. Complete all weighted exam results before publishing combined results "
+                         f"({', '.join(waiting[:5])}{' and more' if len(waiting) > 5 else ''})"}, 409
 
     roster = set()
     for result in subject_results.values():

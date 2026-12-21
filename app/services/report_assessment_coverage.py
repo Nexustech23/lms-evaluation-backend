@@ -12,11 +12,13 @@ from app.services.paper_version import paper_key_version
 from app.services.choice_groups import validate_groups,counted_max,group_for_rows
 
 KIND='co-assessment-coverage'
+RULES='co-coverage-v2'          # change it when the rules change: saved copies made under older rules are worked out again
 METHOD=('Coverage uses faculty-saved question-to-CO allocations, not answer scripts, grades or exam-level Covered CO labels. '
     'A CO is covered when at least one valid saved question allocates it positive marks. Offered marks include every '
     'optional question, so they need not equal the marks a student can earn. Optional coverage is not guaranteed student coverage. '
     'Missing, stale or invalid rubrics remain visible; not-found COs are provisional while setup needs review. '
-    'Legacy rubrics without a paper fingerprint are shown as recorded evidence with unverified paper provenance.')
+    'Rubrics saved before paper versions were recorded are used as saved evidence, and marked as such. '
+    'Course-exit surveys are not assessments of students, so they are not counted here.')
 
 def number(value):
     try:return float(value) if type(value) in (int,float) and math.isfinite(float(value)) else None
@@ -53,11 +55,15 @@ async def owned_course(db,institute,course,programme=None,department=None,batch=
     if not institute_doc or institute_type_of(institute_doc)!='college':raise HTTPException(403,'Reports are available for colleges only')
     return subject,institute_doc
 
+def is_survey(exam):
+    """A course-exit survey: students' opinions, not an assessment of students."""
+    return exam.get('is_course_exit_summary') is True or str(exam.get('exam_type') or '').strip().upper()=='CES'
+
 def assessment(exam,rubrics,known):
     item={'id':str(exam['_id']),'name':str(exam.get('exam_title') or exam.get('folder_name') or exam.get('exam_type') or 'Unnamed assessment'),
         'type':str(exam.get('exam_type') or 'Not specified'),'weight':number(exam.get('weightage')),
         'declared_cos':exam.get('covered_cos') if isinstance(exam.get('covered_cos'),list) else [],
-        'questions':[],'issues':[],'status':'needs_review','paper_match':'unverified','total_marks':None,'offered_marks':None}
+        'questions':[],'issues':[],'notes':[],'status':'needs_review','paper_match':'unverified','total_marks':None,'offered_marks':None}
     if len(rubrics)!=1:
         item['issues'].append('No saved question mapping' if not rubrics else 'Multiple saved rubrics require review')
         return item
@@ -68,7 +74,8 @@ def assessment(exam,rubrics,known):
     if stamp and stamp!=paper_key_version(paper):
         item['paper_match']='stale';item['issues'].append('Saved rubric belongs to a different paper version');return item
     item['paper_match']='matched' if stamp else 'unverified'
-    if not stamp:item['issues'].append('Paper version was not recorded on this legacy rubric')
+    # An older rubric without a recorded paper version is not a fault to review; it is noted, not flagged.
+    if not stamp:item['notes'].append('Saved before paper versions were recorded')
     raw=rubric.get('questionEvaluationDetails')
     if not isinstance(raw,list) or not raw:
         item['issues'].append('No saved question rows');return item
@@ -79,7 +86,7 @@ def assessment(exam,rubrics,known):
     duplicate_ids=Counter(q.get('question_id') for q in raw if isinstance(q,dict) and isinstance(q.get('question_id'),str) and q.get('question_id'))
     for index,q in enumerate(raw,1):
         q=q if isinstance(q,dict) else {}
-        row={'row':index,'label':str(q.get('question_label') or f'Row {index}'),'section':str(q.get('section') or ''),
+        row={'row':index,'label':str(q.get('question_label') or f'Q{index}'),'section':str(q.get('section') or ''),
             'max_marks':number(q.get('maxMarks')),'allocations':{},'issues':[],'choice':None,'part_choice':bool(q.get('partGroups'))}
         if row['max_marks'] is None or row['max_marks']<=0:row['issues'].append('Invalid question maximum')
         if q.get('question_id') is not None and not isinstance(q['question_id'],str):row['issues'].append('Invalid question identity')
@@ -129,9 +136,10 @@ async def build(db,institute,subject,institute_doc):
     known={normal_code(r['code']) for r in rows if r['code'] and code_counts[normal_code(r['code'])]==1 and not r['issues']}
     exams=await db['newsavedDocs'].find({'subject_id':{'$in':[subject['_id'],str(subject['_id'])]},
         'is_deleted':{'$ne':True},'deleted':{'$ne':True},'$or':[{'institute_id':institute},{'institute_id':{'$exists':False}}]},
-        {'folder_name':1,'exam_title':1,'exam_type':1,'weightage':1,'covered_cos':1,'faculty_id':1,'question_paper.version':1,
+        {'folder_name':1,'exam_title':1,'exam_type':1,'is_course_exit_summary':1,'weightage':1,'covered_cos':1,'faculty_id':1,'question_paper.version':1,
          'question_paper.url':1,'question_paper.fileId':1,'question_paper.no_of_questions':1}).sort('_id',1).to_list(201)
     if len(exams)>200:raise HTTPException(400,'This course has more than 200 assessments; narrow its course offering before reporting')
+    surveys=sum(is_survey(e) for e in exams);exams=[e for e in exams if not is_survey(e)]
     refs=[value for e in exams for value in (e['_id'],str(e['_id']))]
     projection={'exam_id':1,'faculty_id':1,'totalMarks':1,'choiceGroups':1,'paper_version':1}
     projection.update({'questionEvaluationDetails.'+field:1 for field in ('maxMarks','cos.co_code','cos.marks',
@@ -179,7 +187,8 @@ async def build(db,institute,subject,institute_doc):
             'assessments':len(assessments),'complete_assessments':sum(a['status']=='complete' for a in assessments),
             'questions':sum(len(a['questions']) for a in assessments),'mapped_questions':mapped_questions,
             'unmapped_questions':sum(bool(q['issues']) for a in assessments for q in a['questions']),
-            'not_found':sum(c['status'] in ('uncovered','not_found','needs_review') for c in cos),'provisional':not complete}}
+            'not_found':sum(c['status'] in ('uncovered','not_found','needs_review') for c in cos),'provisional':not complete,
+            'excluded_surveys':surveys},'rules':RULES}
 
 def key(institute,course,scope):return hashlib.sha256(json.dumps([str(institute),course,scope],sort_keys=True).encode()).hexdigest()
 
@@ -195,7 +204,7 @@ async def read(db,institute,course,programme=None,department=None,batch=None,sem
     latest=await report_store.latest_id(db,institute,scope_key,KIND)
     if latest:
         saved=await report_store.load(db,institute,latest,scope_key,KIND)
-        if saved['snapshot'].get('source_revision')==revision:return saved
+        if saved['snapshot'].get('source_revision')==revision and saved.get('rules')==RULES:return saved
     result=await build(db,institute,subject,inst)
     generation=await report_store.reserve(db,institute,scope_key,scope,KIND)
     async def commit(advance,doc):
