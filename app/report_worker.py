@@ -10,6 +10,7 @@ from app.core.diagnostics import configure_logging
 from app.core.observability import install_slow_query_logging
 from app.core.redis_client import connect_to_redis, close_redis_connection
 from app.db.mongodb import connect_to_mongo, ping_mongo, get_database, close_mongo_connection
+from app.services import report_store
 from app.services.report_store import ensure_indexes
 from app.services import report_jobs
 from app.services import report_outbox, report_reconcile
@@ -46,14 +47,26 @@ async def shutdown(ctx):
 
 class WorkerSettings:
     functions = [report_jobs.run_attainment_build]
-    cron_jobs = [cron(report_jobs.recover_reports, second=set(range(0, 60, 5)), run_at_startup=True)]
+    cron_jobs = [cron(report_jobs.recover_reports, second=set(range(0, 60, 5)), run_at_startup=True),
+                 # Hourly removal of old saved report copies; a database lock lets one worker run it.
+                 cron(report_store.cleanup_job, minute=17, second=0)]
     queue_name = report_jobs.QUEUE
     redis_settings = RedisSettings.from_dsn(settings.REDIS_URL)
     on_startup = startup
     on_shutdown = shutdown
-    max_jobs = 2
+    max_jobs = settings.REPORT_WORKER_MAX_JOBS
     max_tries = 1  # Durable Mongo attempts, not transport retries, own the retry policy.
     job_timeout = 900
     keep_result = 0
     job_completion_wait = 5
     handle_signals = sys.platform != 'win32'
+
+
+if __name__ == '__main__':
+    if settings.REPORT_QUEUE_TRANSPORT == 'mongo':
+        import asyncio
+        from app.report_mongo_worker import main
+        asyncio.run(main())
+    else:
+        from arq.worker import run_worker
+        run_worker(WorkerSettings)

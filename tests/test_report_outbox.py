@@ -197,6 +197,9 @@ def test_source_change_during_worker_build_requeues_without_publishing_old_input
         monkeypatch.setattr(calculation, 'prepare_attainment', original)
         await jobs.collection(db).update_one({'_id': job['_id']},
             {'$set': {'next_attempt_at': jobs.now() - timedelta(seconds=1)}})
+        # The records have since been quiet for longer than the quiet period.
+        await db['report_source_revisions'].update_one({'_id': str(INSTITUTE)},
+            {'$set': {'changed_at': jobs.now() - timedelta(minutes=5)}})
         await jobs.run_attainment_build({'db': db}, job['_id'])
         stored = await jobs.get_build(db, INSTITUTE, job['_id'])
         assert stored['state'] == 'complete'
@@ -237,6 +240,26 @@ def test_replayed_event_does_not_keep_postponing_queued_work(monkeypatch):
         await jobs.request_build(db, A, automatic=True, requested_revision=2)
         stored = await jobs.get_build(db, A, job['_id'])
         assert stored['next_attempt_at'].replace(tzinfo=None) == past.replace(tzinfo=None, microsecond=past.microsecond // 1000 * 1000)
+    run(scenario())
+
+
+def test_core_attainment_sources_refresh_with_optional_views_disabled(monkeypatch):
+    from app.core.config import settings
+    monkeypatch.setattr(settings,'REPORT_VIEWS_ENABLED',False)
+    async def dispatch(*args,**kwargs): pass
+    monkeypatch.setattr(jobs,'dispatch',dispatch)
+    async def scenario():
+        raw,db=setup();await jobs.ensure_indexes(db)
+        from app.services.reports_attainment_runs import scope_key
+        scope={'programme':None,'batch':None,'semester':None};key=scope_key(A,**scope)
+        for kind in ('consolidated-co','direct-po','pso-attainment'):
+            generation=await report_store.reserve(db,A,key,scope,kind)
+            await report_store.publish(db,A,key,generation,{'scope':scope},source_revision=0,report_type=kind)
+        await outbox.changed(db,[A],'source_edit',None)
+        await outbox.dispatch_outbox({'db':db,'redis':None,'institute_id':str(A)})
+        for kind in ('consolidated-co','direct-po','pso-attainment'):
+            assert await jobs.active_build(db,A,key,kind)
+        assert await db['report_outbox'].count_documents({'state':'pending'})==0
     run(scenario())
 
 
@@ -285,3 +308,96 @@ def test_database_dependency_wraps_motor_sources_and_preserves_read_cursors(monk
         assert isinstance(db['answerDetails'].find({}), AsyncIOMotorCursor)
         assert not isinstance(db['report_outbox'], ReportingCollection)
     finally: client.close()
+
+
+# --- Builds while records keep changing (exam marking) -------------------------------------
+def busy_fixture():
+    from tests.test_reports_attainment import standard
+    from tests.test_reports_overview import INSTITUTE
+    fixture, subject = standard(); raw = StoreDb()
+    for name, collection in fixture.c.items():
+        if collection.docs: raw.database[name].insert_many(collection.docs)
+    return Database(raw), subject, INSTITUTE
+
+
+def test_build_waits_for_a_quiet_moment_without_using_an_attempt():
+    async def scenario():
+        db, _, INSTITUTE = busy_fixture(); await jobs.ensure_indexes(db)
+        job = await jobs.request_build(db, INSTITUTE)
+        changed = jobs.now() - timedelta(seconds=5)
+        await db['report_source_revisions'].update_one({'_id': str(INSTITUTE)},
+            {'$set': {'revision': 3, 'changed_at': changed}}, upsert=True)
+        await jobs.run_attainment_build({'db': db}, job['_id'])
+        stored = await jobs.get_build(db, INSTITUTE, job['_id'])
+        assert stored['state'] == 'queued' and stored['attempts'] == 0 and stored['quiet_waits'] == 1
+        wait = jobs.aware(stored['next_attempt_at']) - changed
+        assert abs(wait.total_seconds() - jobs.QUIET_SECONDS) < 1
+        assert await report_store.latest_id(db, INSTITUTE, job['scope_key']) is None
+    run(scenario())
+
+
+def test_quiet_wait_has_a_limit_so_busy_records_cannot_postpone_a_build_forever():
+    async def scenario():
+        db, _, INSTITUTE = busy_fixture(); await jobs.ensure_indexes(db)
+        job = await jobs.request_build(db, INSTITUTE)
+        await jobs.collection(db).update_one({'_id': job['_id']},
+            {'$set': {'created_at': jobs.now() - timedelta(seconds=jobs.MAX_QUIET_WAIT + 1)}})
+        await db['report_source_revisions'].update_one({'_id': str(INSTITUTE)},
+            {'$set': {'revision': 0, 'changed_at': jobs.now()}}, upsert=True)
+        await jobs.run_attainment_build({'db': db}, job['_id'])
+        assert (await jobs.get_build(db, INSTITUTE, job['_id']))['state'] == 'complete'
+    run(scenario())
+
+
+def test_after_repeated_changes_the_build_publishes_an_honestly_older_copy(monkeypatch):
+    from app.services import reports_attainment as calculation
+    async def scenario():
+        db, subject, INSTITUTE = busy_fixture(); await jobs.ensure_indexes(db)
+        job = await jobs.request_build(db, INSTITUTE)
+        await jobs.collection(db).update_one({'_id': job['_id']},
+            {'$set': {'source_restarts': jobs.TOLERATE_AFTER_RESTARTS, 'created_at': jobs.now() - timedelta(seconds=jobs.MAX_QUIET_WAIT + 1)}})
+        original = calculation.prepare_attainment
+        async def changed_during_build(*args, **kwargs):
+            await db['subjectDetails'].update_one({'_id': subject['_id']}, {'$set': {'subject_name': 'Changed again'}})
+            return await original(*args, **kwargs)
+        monkeypatch.setattr(calculation, 'prepare_attainment', changed_during_build)
+        started = await outbox.revision(db, INSTITUTE)
+        await jobs.run_attainment_build({'db': db}, job['_id'])
+        stored = await jobs.get_build(db, INSTITUTE, job['_id'])
+        assert stored['state'] == 'complete' and stored['tolerate_changes'] is True
+        snapshot = await report_store.load(db, INSTITUTE, stored['report_id'], job['scope_key'])
+        current = await outbox.revision(db, INSTITUTE)
+        # The copy keeps the revision it started from, so it reads as older than the latest records.
+        assert snapshot['snapshot']['source_revision'] == started and current > started
+    run(scenario())
+
+
+def test_strict_fence_still_refuses_and_lenient_fence_accepts():
+    async def scenario():
+        _, db = setup()
+        await db['report_source_revisions'].insert_one({'_id': 'inst', 'revision': 5})
+        with pytest.raises(outbox.SourceChanged):
+            await outbox.fence(db, 'inst', 4, None)
+        await outbox.fence(db, 'inst', 5, None)
+        await outbox.fence(db, 'inst', None, None)
+        with pytest.raises(outbox.SourceChanged):
+            await outbox.fence(db, 'unknown', None, None)
+    run(scenario())
+
+
+def test_tolerant_dependency_accepts_a_recent_older_copy_only_when_asked(monkeypatch):
+    from app.services import report_views
+    from app.services.reports_attainment_runs import scope_key
+    async def scenario():
+        _, db = setup(); institute = ObjectId()
+        async def no_dispatch(*args, **kwargs): pass
+        monkeypatch.setattr(jobs, 'dispatch', no_dispatch)
+        key = scope_key(institute, None, None, None)
+        generation = await report_store.reserve(db, institute, key, {}, 'consolidated-co')
+        await report_store.publish(db, institute, key, generation, {'generated_at': jobs.now().isoformat(), 'courses': []},
+                                   source_revision=7, report_type='consolidated-co')
+        with pytest.raises(report_views.DependencyPending):
+            await report_views.dependency(db, institute, 'consolidated-co', None, None, None, 9, jobs.now())
+        found = await report_views.dependency(db, institute, 'consolidated-co', None, None, None, 9, jobs.now(), tolerate=True)
+        assert found['snapshot']['source_revision'] == 7
+    run(scenario())

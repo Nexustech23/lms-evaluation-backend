@@ -115,8 +115,8 @@ async def calculate(db,job,revision,commit):
     metadata,policies,programmes=await inputs(db,institute,**scope)
     valid=[p for p in policies if not policy_issues(p)]
     dsource=isource=None
-    if any(p['direct_weight']>0 for p in valid):dsource=await report_views.dependency(db,institute,direct.KIND,**scope,revision=revision,requested_at=created)
-    if any(p['indirect_weight']>0 for p in valid):isource=await report_views.dependency(db,institute,indirect.KIND,**scope,revision=revision,requested_at=created)
+    if any(p['direct_weight']>0 for p in valid):dsource=await report_views.dependency(db,institute,direct.KIND,**scope,revision=revision,requested_at=created,tolerate=job.get('tolerate_changes',False))
+    if any(p['indirect_weight']>0 for p in valid):isource=await report_views.dependency(db,institute,indirect.KIND,**scope,revision=revision,requested_at=created,tolerate=job.get('tolerate_changes',False))
     targets=await direct.get_targets(db,institute)
     report=compose(metadata,policies,programmes,dsource,isource,targets.get('final_po_attainment'))
     result=await report_jobs.collection(db).update_one(report_jobs.ownership(job),{'$set':{'progress':{'processed':len(policies),'total':len(policies)}}})

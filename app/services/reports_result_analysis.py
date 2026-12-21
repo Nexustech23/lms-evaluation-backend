@@ -6,23 +6,38 @@
 # numbers plus a "Report info" sheet that says what the numbers cover and how they were worked out.
 # ============================================================
 
+import asyncio
+import hashlib
 import io
+import json
+import logging
+import re
 import statistics
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from bson import ObjectId
+from fastapi import HTTPException
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
 
+from app.models.institute import institute_type_of
+from app.services import report_outbox, report_store
 from app.services.reports_overview import (
     AT_RISK_MIN_CGPA, AT_RISK_MIN_FAILED_PAPERS, FAIL_GRADES, GRADE_ORDER, PASS_TARGET_PERCENT, _failed, _grades,
-    _iso, _mean, _mean_cgpa, _number, _pass_summary, _percent, data_as_of, institute_name_of, load_scope,
+    _iso, _mean, _mean_cgpa, _number, _object_id, _pass_summary, _percent, data_as_of, institute_name_of, load_scope,
     scope_filters, scope_summary, scope_text,
 )
+from app.services.result_revision import transaction
 from app.services.reports_privacy import LOW_NUMBER, SMALL_GROUP, group_state, hidden_indexes, hide_fields, stamp
 
 CGPA_BANDS = [(0, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10)]
+# The only transcript fields this report reads; fetching just these keeps the first calculation quick.
+TRANSCRIPT_FIELDS = ("cgpa", "subjects.subject", "subjects.grade", "subjects.marks",
+                     "updated_at", "created_at", "evaluated_at", "reviewed_at")
+KIND = "result-analysis-page"
+RULES = "result-analysis-v2"          # change it when the numbers are worked out differently: old copies are then recalculated
+log = logging.getLogger(__name__)
 
 
 def _grade_key(grade: str):
@@ -135,7 +150,8 @@ def _marks_distribution(records: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 async def build_result_analysis(db, institute_id: ObjectId, programme: Optional[str] = None,
                                 batch: Optional[str] = None, semester: Optional[int] = None) -> Dict[str, Any]:
-    ctx = await load_scope(db, institute_id, programme, batch, semester)
+    ctx = await load_scope(db, institute_id, programme, batch, semester, with_exams=False, with_subjects=False,
+                           transcript_fields=TRANSCRIPT_FIELDS)
     records, previous = ctx["semester_records"], ctx["previous_records"]
     batch_by_id, programme_name = ctx["batch_by_id"], ctx["programme_name"]
 
@@ -241,6 +257,60 @@ async def build_result_analysis(db, institute_id: ObjectId, programme: Optional[
                   "at_risk_failed_papers": AT_RISK_MIN_FAILED_PAPERS, "at_risk_min_cgpa": AT_RISK_MIN_CGPA,
                   "small_group": SMALL_GROUP, "low_number": LOW_NUMBER},
     }
+
+
+# ---- saved copy ------------------------------------------------------------------------------------------------------
+# Working the report out reads every result in the college, so the finished report is saved and reused until a result,
+# course, batch or programme changes (the institute's source revision moves on). It holds counts only, no student names.
+
+def scope_key(institute_id: ObjectId, programme: Optional[str], batch: Optional[str], semester: Optional[int]) -> str:
+    return hashlib.sha256(json.dumps([str(institute_id), programme, batch, semester]).encode()).hexdigest()
+
+
+async def read(db, institute_id: ObjectId, programme: Optional[str] = None, batch: Optional[str] = None,
+               semester: Optional[int] = None, report_id: Optional[str] = None) -> Dict[str, Any]:
+    """The report for one scope: its saved copy while the results behind it are unchanged, otherwise worked out again
+    and saved. With report_id, that exact saved copy (so a download matches the page it came from)."""
+    institute, revision = await asyncio.gather(db["instituteDetails"].find_one({"_id": institute_id}),
+                                               report_outbox.revision(db, institute_id))
+    if not institute:
+        raise HTTPException(status_code=400, detail="Institute profile not found")
+    if institute_type_of(institute) != "college":
+        raise HTTPException(status_code=403, detail="Reports are available for colleges only")
+    programme_id, batch_id = _object_id(programme, "programme"), _object_id(batch, "batch")
+    key = scope_key(institute_id, str(programme_id) if programme_id else None, str(batch_id) if batch_id else None,
+                    semester)
+
+    wanted = report_id if isinstance(report_id, str) and re.fullmatch(r"[0-9a-f]{32}", report_id) else None
+    if not wanted:
+        wanted = await report_store.latest_id(db, institute_id, key, KIND)
+    if wanted:
+        try:
+            saved = await report_store.load(db, institute_id, wanted, key, KIND)
+            if saved.get("calculation") == RULES and (wanted == report_id
+                                                      or saved["snapshot"].get("source_revision") == revision):
+                return saved
+        except HTTPException:                                 # gone, or for another scope: work it out afresh
+            pass
+
+    report = await build_result_analysis(db, institute_id, programme, batch, semester)
+    report["calculation"] = RULES
+    try:
+        await db["report_source_revisions"].update_one({"_id": str(institute_id)}, {"$setOnInsert": {"revision": 0}},
+                                                      upsert=True)
+        generation = await report_store.reserve(db, institute_id, key, report["scope"], KIND)
+
+        async def commit(advance, doc):
+            async def publish(session):
+                await report_outbox.fence(db, institute_id, revision, session)
+                await advance(session)
+            await transaction(db, publish)
+
+        return await report_store.publish(db, institute_id, key, generation, report, commit=commit,
+                                          source_revision=revision, report_type=KIND)
+    except Exception:                                         # saving is only a speed-up: the page still gets its numbers
+        log.warning("Result Analysis copy was not saved", exc_info=True)
+        return report
 
 
 # ---- Excel export ----------------------------------------------------------------------------------------------------

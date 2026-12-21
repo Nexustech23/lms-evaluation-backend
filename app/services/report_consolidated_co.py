@@ -71,7 +71,7 @@ def component(exam):
     name = re.sub(r'[^A-Z0-9]+', ' ', str(exam.get('exam_type') or '').upper()).strip()
     if re.match(r'^(CES|COURSE EXIT SURVEY)(?:\b|\d)', name): return 'indirect'
     if re.match(r'^(ESA|END TERM|END SEMESTER|END SEM|EXTERNAL)(?:\b|\d)', name): return 'external'
-    if re.match(r'^(CT|CA|QUIZ|MCQ|ASS|MOOCS|MSA|MID TERM|MID SEMESTER|MID SEM|INTERNAL|CLASS TEST|ASSIGNMENT|LABORATORY)(?:\b|\d)', name): return 'internal'
+    if re.match(r'^(CT|CA|QUIZ|MCQ|ASS|MOOCS|MOOC|MSA|MID TERM|MID SEMESTER|MID SEM|INTERNAL|CLASS TEST|ASSIGNMENT|LABORATORY|LAB|PRACTICAL|PROJECT|PRESENTATION|SEMINAR|ACTIVITY|CASE STUDY)(?:\b|\d)', name): return 'internal'
     return 'unknown'
 
 
@@ -223,9 +223,11 @@ def assess(subject, programme, exams, index=None):
                 'status':'ready' if complete else 'incomplete'}
         for exam in parts: exam.pop('co',None)
     state = 'needs_configuration' if issues else 'no_data' if not selected else 'ready' if rows and all(r['score'] is not None for r in rows) else 'incomplete'
+    from app.services.report_assessment_analysis import build_course as assessment_analysis
     return {'status':state,'issues':issues,'target':target,'scale':max([b['level'] for b in bands] or [3]),'comparison_percent':bands[0]['comparision_percentage'] if bands else None,
         'bands':bands,'cos':rows,'exams':exam_info,'assessed':sum(r['score'] is not None for r in rows),'met':sum(r['attained'] is True for r in rows),
-        'unmatched':sum(not s['matched'] for s in evidence.values()),'_students':list(evidence.values())}
+        'unmatched':sum(not s['matched'] for s in evidence.values()),'_students':list(evidence.values()),
+        'assessment_analysis':assessment_analysis(subject,programme,exams,index)}
 
 
 async def build(db, institute, programme=None, batch=None, semester=None, progress=None):
@@ -265,7 +267,7 @@ async def build(db, institute, programme=None, batch=None, semester=None, progre
             if progress: await progress(completed,len(subjects))
             return {**labels[str(subject['_id'])],**result}
     rows=await asyncio.gather(*(course(s) for s in subjects))
-    return {**{k:base[k] for k in ('institute','generated_at','scope','scope_labels','filters')},'courses':rows,'method':METHOD,'rules':'consolidated-co-v1'}
+    return {**{k:base[k] for k in ('institute','generated_at','scope','scope_labels','filters')},'courses':rows,'method':METHOD,'rules':'consolidated-co-v2'}
 
 
 async def calculate(db,job,revision,commit):
@@ -275,19 +277,25 @@ async def calculate(db,job,revision,commit):
         result=await report_jobs.collection(db).update_one(report_jobs.ownership(job),{'$set':{'progress':{'processed':done,'total':total}}})
         if result.matched_count!=1: raise report_jobs.LeaseLost()
     report=await build(db,institute,**scope,progress=progress)
-    await report_store.publish(db,institute,job['scope_key'],generation,report,commit=commit,source_revision=revision,report_type=KIND)
+    saved=await report_store.publish(db,institute,job['scope_key'],generation,report,commit=commit,source_revision=revision,report_type=KIND)
+    # Keep the small part the PO/PSO trend needs (student counts per CO), so it never reads this whole report.
+    from app.services import outcome_trends, report_assessment_analysis
+    await outcome_trends.keep_co_coverage(db,institute,saved,job['scope_key'])
+    await report_assessment_analysis.keep_part(db,institute,saved,job['scope_key'])
+    await keep_pieces(db,institute,saved,job['scope_key'])
 
 
-async def read(db,institute,programme=None,batch=None,semester=None,report_id=None,rebuild=False):
+async def read(db,institute,programme=None,batch=None,semester=None,report_id=None,rebuild=False,loader=None):
+    """loader: how to load the saved copy (default the whole report); a view needing only part of it passes its own."""
     key=scope_key(institute,programme,batch,semester)
     selected=report_id or await report_store.latest_id(db,institute,key,KIND)
-    data=await report_store.load(db,institute,selected,key,KIND) if selected else None
+    data=await (loader or report_store.load)(db,institute,selected,key,KIND) if selected else None
     metadata=None
     if not data:
         # Validate academic relationships before queuing work and expose usable filters immediately.
         metadata=await catalogue.build(db,institute,programme=programme,batch=batch,semester=semester)
     revision=await report_outbox.revision(db,institute)
-    stale=not data or data['snapshot'].get('source_revision')!=revision
+    stale=not data or data['snapshot'].get('source_revision')!=revision or data.get('rules')=='consolidated-co-v1'
     job=await report_jobs.active_build(db,institute,key,KIND) if not report_id else None
     if (stale or rebuild) and not report_id and not job:
         previous=await report_jobs.collection(db).find_one({'institute_id':str(institute),'scope_key':key,'report_type':KIND},sort=[('created_at',-1)])
@@ -321,11 +329,9 @@ def view(report,department=None,course=None,search='',status='all',page=1,page_s
         'courses':{'items':[public(r) for r in (matches if export else matches[(page-1)*page_size:page*page_size])], 'total':len(matches),'page':page,'pages':pages}}
 
 
-def student_view(row,search='',page=1,page_size=10):
-    needle=search.strip().casefold()
-    matches=[s for s in row['_students'] if not needle or needle in ' '.join(str(s.get(k) or '') for k in ('name','roll_no','enrollment_no')).casefold()]
-    pages=max(1,(len(matches)+page_size-1)//page_size);page=min(page,pages)
-    return {'course':{k:v for k,v in row.items() if k!='_students'},'students':{'items':matches[(page-1)*page_size:page*page_size],'total':len(matches),'page':page,'pages':pages}}
+def student_view(row,search='',page=1,page_size=10,co=None,band='all',component='combined',export=False):
+    from app.services.report_student_co_distribution import view as distribution_view
+    return distribution_view(row,search,page,page_size,co,band,component,export)
 
 
 def workbook(report):
@@ -381,3 +387,92 @@ def pdf_html(report):
     return ('<!doctype html><html><head><meta charset="utf-8"><style>@page{size:A4 landscape}body{font:12px Arial;color:#253b4f}h1{font-size:24px}h2{font-size:16px;margin:0 0 7px}table{width:100%;border-collapse:collapse;margin:12px 0}th,td{border:1px solid #dbe4ec;padding:7px;text-align:left}th{background:#eff4f7}th.course{background:white;font-weight:normal;border:none;padding:8px 0}th.course p{margin:6px 0;font-size:11px}thead{display:table-header-group}tr{break-inside:avoid}section{break-inside:avoid}.issue{color:#9b4a42}</style></head><body>'
         f'<h1>Consolidated CO Attainment</h1><p>{e(report["institute"])} · Snapshot {e(report.get("report_id"))} · {e(report["generated_at"])}</p>'
         f'<p>{e(METHOD)}</p><p>{e(selection_label(report))}</p>'+ (body or '<p>No matching courses.</p>')+'</body></html>')
+
+
+# ---- Fast reading: small saved pieces instead of the whole report -------------------------------------------------------
+# A saved CO report is mostly per-student rows (about 97% of it, up to tens of MB). The overview needs none of them and the
+# level-wise student view needs only one course's. So when a report is built, two kinds of compressed piece are kept:
+# a summary (the report without student rows) and one piece per course (that course's full row). A saved report never
+# changes, so its pieces cannot go stale. Without pieces (older reports) the whole report is read as before.
+
+SUMMARIES='report_co_summaries'
+COURSE_ROWS='report_co_course_rows'
+_PIECE_CACHE={}
+
+
+def summary_part(report):
+    return {**{k:v for k,v in report.items() if k!='courses'},
+            'courses':[{k:v for k,v in c.items() if k!='_students'} for c in report.get('courses',[])]}
+
+
+def _pack(value):
+    import json,zlib
+    from bson import Binary
+    return Binary(zlib.compress(json.dumps(value,default=str,ensure_ascii=False,allow_nan=False).encode('utf-8'),6))
+
+
+def _unpack(payload):
+    import json,zlib
+    return json.loads(zlib.decompress(bytes(payload)).decode('utf-8'))
+
+
+async def keep_pieces(db,institute,report,key):
+    """Called when a CO report is published. Keeping pieces is only a speed-up: a failure never fails the build."""
+    from datetime import datetime,timezone
+    from pymongo import UpdateOne
+    try:
+        rid,now=report['report_id'],datetime.now(timezone.utc)
+        summary=_pack(summary_part(report))
+        if len(summary)<=12*1024*1024:
+            await db[SUMMARIES].update_one({'_id':rid,'institute_id':str(institute)},{'$set':{'scope_key':key,
+                'payload':summary,'created_at':now}},upsert=True)
+        writes=[]
+        for course in report.get('courses',[]):
+            body=_pack(course)
+            if len(body)>12*1024*1024: continue          # that course is then read from the whole report
+            writes.append(UpdateOne({'_id':f"{rid}:{course['id']}",'institute_id':str(institute)},{'$set':{'report_id':rid,
+                'scope_key':key,'course':course['id'],'payload':body,'created_at':now}},upsert=True))
+        for start in range(0,len(writes),50):
+            await db[COURSE_ROWS].bulk_write(writes[start:start+50],ordered=False)
+    except Exception:
+        pass
+
+
+async def _complete(db,institute,report_id,key):
+    return await db['report_manifests'].find_one({'_id':report_id,'institute_id':str(institute),'report_type':KIND,
+        'scope_key':key,'state':'complete'},{'_id':1})
+
+
+def _cache(name,value=None):
+    if value is None: return _PIECE_CACHE.get(name)
+    _PIECE_CACHE[name]=value
+    while len(_PIECE_CACHE)>24: _PIECE_CACHE.pop(next(iter(_PIECE_CACHE)))
+    return value
+
+
+async def load_summary(db,institute,report_id,key,kind=KIND):
+    """Loader for read(): the report without student rows."""
+    import json
+    cached=_cache(('summary',str(institute),report_id,key))
+    if cached is not None: return json.loads(cached)
+    kept=await db[SUMMARIES].find_one({'_id':report_id,'institute_id':str(institute),'scope_key':key})
+    if not kept: return summary_part(await report_store.load(db,institute,report_id,key,kind))
+    if not await _complete(db,institute,report_id,key): raise HTTPException(404,'Report snapshot not found')
+    value=_unpack(kept['payload'])
+    _cache(('summary',str(institute),report_id,key),json.dumps(value))
+    return value
+
+
+async def load_course(db,institute,report_id,key,course):
+    """One course's full row, student rows included, or None when that course is not in the report."""
+    import json
+    cached=_cache(('course',str(institute),report_id,key,course))
+    if cached is not None: return json.loads(cached)
+    kept=await db[COURSE_ROWS].find_one({'_id':f'{report_id}:{course}','institute_id':str(institute),'scope_key':key})
+    if kept:
+        if not await _complete(db,institute,report_id,key): raise HTTPException(404,'Report snapshot not found')
+        row=_unpack(kept['payload'])
+    else:
+        row=next((r for r in (await report_store.load(db,institute,report_id,key,KIND))['courses'] if r['id']==course),None)
+    if row is not None: _cache(('course',str(institute),report_id,key,course),json.dumps(row))
+    return row

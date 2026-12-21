@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict
 
 from bson import ObjectId
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.api.deps import (
@@ -56,6 +56,7 @@ from app.schemas.institute_hierarchy import (
 )
 from app.utils.batch import load_by_ids
 from app.utils.query import search_regex
+from app.services import outcome_mapping
 
 # Router-level gate: this whole surface is institute-admin / faculty only.
 # Previously it was just Depends(get_current_identity) (any authenticated user
@@ -444,6 +445,7 @@ async def get_programme_po(
         "success": True,
         "programme": serialize_programme(programme),
         "po": programme.get("po", []),
+        "pso": programme.get("pso", []),
         "targets": programme.get("targets", []),
         "coAttainmentTarget": programme.get("coAttainmentTarget", []),
     }
@@ -1462,6 +1464,19 @@ async def get_subjects_by_institute(
         "subjects": populated,
     }
 
+
+@router.get('/subject/{subject_id}/outcome-mapping')
+async def get_outcome_mapping(subject_id:str,response:Response,identity=Depends(get_current_identity),db=Depends(get_database)):
+    response.headers['Cache-Control']='no-store'
+    return await outcome_mapping.read(db,identity,subject_id)
+
+@router.put('/subject/{subject_id}/outcome-mapping')
+async def save_outcome_mapping(subject_id:str,payload:outcome_mapping.MappingUpdate,
+        response:Response,identity=Depends(get_current_identity),db=Depends(get_database)):
+    response.headers['Cache-Control']='no-store'
+    result=await outcome_mapping.save(db,identity,subject_id,payload)
+    await bust_institute_hierarchy(str(result['subject'].get('institute_id','')))
+    return result
 
 @router.get("/subject/{subject_id}")
 async def get_subject_by_id(

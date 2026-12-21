@@ -56,15 +56,15 @@ services:
     networks:
       - lms-shared
 
-  # Dedicated deterministic reporting worker. This profile does not enable AI jobs.
+  # Required for automatic report freshness; starts with the API by default.
+  # This service never consumes AI jobs or sends report emails.
   lms-report-worker:
     build:
       context: .
       args:
         APP_GIT_COMMIT: ${APP_GIT_COMMIT:-unknown}
         APP_SOURCE_DIRTY: ${APP_SOURCE_DIRTY:-unknown}
-    command: arq app.report_worker.WorkerSettings
-    profiles: ["reports"]
+    command: python -m app.report_worker
     env_file:
       - .env
     volumes:
@@ -87,6 +87,16 @@ services:
       - .env
     volumes:
       - ./logs:/app/logs
+    restart: unless-stopped
+    networks:
+      - lms-shared
+
+  lms-report-email-worker:
+    build: .
+    command: arq app.report_email_worker.WorkerSettings
+    profiles: ["report-emails"]
+    env_file:
+      - .env
     restart: unless-stopped
     networks:
       - lms-shared

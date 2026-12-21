@@ -64,7 +64,8 @@ async def build(db, institute_id, programme=None, department=None, batch=None, s
                 aliases[(r['batch_id'], r['semester'], field, norm(r[field]))].add(r['id'])
     batch_ids = {r['batch_id'] for r in courses if r['batch_id']}
     from bson import ObjectId
-    query = {'institute_id': institute_id, 'batch_id': {'$in': [ObjectId(b) for b in batch_ids] + list(batch_ids)}}
+    query = {'institute_id': institute_id, 'batch_id': {'$in': [ObjectId(b) for b in batch_ids] + list(batch_ids)},
+             'is_deleted': {'$ne': True}, 'deleted': {'$ne': True}, 'is_active': {'$ne': False}}
     if semester is not None:
         query['semester_no'] = semester
     records = await db['academic_transcripts'].find(query, {'batch_id': 1, 'semester_no': 1, 'student_id': 1,

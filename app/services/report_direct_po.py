@@ -8,6 +8,7 @@ from collections import Counter
 from datetime import datetime, timezone
 import html
 import io
+import logging
 import re
 
 from bson import ObjectId
@@ -108,13 +109,23 @@ async def calculate(db,job,revision,commit):
     if (datetime.now(timezone.utc)-created).total_seconds()>1800:raise RuntimeError('Consolidated CO dependency did not become available in time')
     result=await report_jobs.collection(db).update_one(report_jobs.ownership(job),{'$set':{'progress':{'state':'waiting_for_consolidated_co'}}})
     if result.matched_count!=1:raise report_jobs.LeaseLost()
-    source=await report_views.dependency(db,institute,consolidated.KIND,**scope,revision=revision,requested_at=created)
+    source=await report_views.dependency(db,institute,consolidated.KIND,**scope,revision=revision,requested_at=created,tolerate=job.get('tolerate_changes',False))
     matrices,targets=await asyncio.gather(mapping.build(db,institute,**scope,export=True),get_targets(db,institute))
     report=compose(source,matrices,targets.get('po_attainment'))
     generation=await report_store.reserve(db,institute,job['scope_key'],scope,KIND)
     result=await report_jobs.collection(db).update_one(report_jobs.ownership(job),{'$set':{'progress':{'processed':len(report['courses']),'total':len(report['courses'])}}})
     if result.matched_count!=1:raise report_jobs.LeaseLost()
     await report_store.publish(db,institute,job['scope_key'],generation,report,commit=commit,source_revision=revision,report_type=KIND)
+    await save_yearly_history(db,institute,job['scope_key'],'PO')
+
+
+async def save_yearly_history(db,institute,key,family):
+    """Update the PO/PSO trend's automatic yearly records. A failure here never fails the published report."""
+    try:
+        from app.services import outcome_trends
+        await outcome_trends.auto_save(db,institute,key,family)
+    except Exception:
+        logging.getLogger(__name__).exception('Automatic %s yearly record was not saved',family)
 
 
 async def read(db,institute,programme=None,batch=None,semester=None,report_id=None,rebuild=False,*,kind=KIND):

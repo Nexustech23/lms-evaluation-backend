@@ -25,6 +25,17 @@ def test_real_result_join_weighted_sum_privacy_and_allocation_gaps():
  assert 'PRIVATE-STUDENT' not in json.dumps(data) and 'Secret teacher' not in json.dumps(data)
 
 
+def test_comparison_covers_all_pages_without_disclosing_course_details():
+ data=asyncio.run(r.build(fixture(),I))
+ first=data['faculty'][0]
+ data['faculty']=[{**copy.deepcopy(first),'id':str(ObjectId()),'name':f'Faculty {i}'} for i in range(14)]
+ result=r.view(data,page=2)
+ assert len(result['faculty']['items'])==6 and len(result['comparison'])==14
+ assert result['comparison'][0]['page']==1 and result['comparison'][8]['page']==2
+ assert result['summary']['faculty']==14
+ assert all('courses' not in item and 'classified_results' not in item for item in result['comparison'])
+
+
 def test_true_zero_and_missing_not_replaced_by_zero():
  db=fixture();db.database.academic_transcripts.update_many({}, {'$set':{'subjects':[{'subject':'Course 002','grade':'F'}]}})
  data=asyncio.run(r.build(db,I));teachers={t['id']:t for t in data['faculty']}

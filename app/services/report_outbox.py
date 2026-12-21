@@ -13,7 +13,7 @@ WATCHED = frozenset({'users', 'studentDetails', 'facultyDetails', 'instituteDeta
     'newsavedDocs', 'answerDetails', 'evaluationDetails', 'academic_transcripts',
     'StudentSubjectRelationModel', 'schoolGradings', 'relativeGradings', 'reportTargets',
     'indirectSurveys', 'indirectSurveyResponses', 'finalPoPolicies', 'facultyTeachingFeedback'})
-IGNORED = frozenset({'password', 'password_hash', 'last_login', 'last_seen', 'updated_at',
+IGNORED = frozenset({'password', 'password_hash', 'last_login', 'last_seen', 'updated_at', 'project_write_revision', 'graduation_write_revision',
     'text', 'extracted_text', 'extractedText', 'raw_text', 'ocr_text', 'raw_response', 'raw_provider_response',
     'feedback', 'reasoning', 'improvement_suggestions', 'extracted_answers', 'file_bytes', 'pdf_bytes'})
 PROJECTION = {key: 0 for key in IGNORED}
@@ -87,9 +87,16 @@ async def changed(db, institutes, reason, session):
 
 
 async def fence(db, institute_id, expected, session):
-    # A write, not merely a snapshot read: concurrent source commits conflict here.
+    """A write, not merely a snapshot read: concurrent source commits conflict here.
+
+    expected=None publishes even though inputs changed during the build. The caller saves the
+    revision it started from, so readers still see the copy as older than the latest records.
+    """
+    query = {'_id': str(institute_id)}
+    if expected is not None:
+        query['revision'] = expected
     result = await db['report_source_revisions'].update_one(
-        {'_id': str(institute_id), 'revision': expected}, {'$inc': {'publication_fence': 1}}, session=session)
+        query, {'$inc': {'publication_fence': 1}}, session=session)
     if result.matched_count != 1:
         raise SourceChanged('Report inputs changed')
 
@@ -207,9 +214,12 @@ async def record(db, session, name, before, after):
 
 async def dispatch_outbox(ctx):
     db = ctx['db']
-    events = await db['report_outbox'].find({'state': 'pending', '$or': [
+    query = {'state': 'pending', '$or': [
         {'next_attempt_at': {'$exists': False}}, {'next_attempt_at': {'$lte': now()}}
-    ]}).sort('created_at', 1).to_list(length=100)
+    ]}
+    if ctx.get('institute_id'):
+        query['institute_id'] = str(ctx['institute_id'])
+    events = await db['report_outbox'].find(query).sort('created_at', 1).to_list(length=100)
     for institute in sorted({event['institute_id'] for event in events}):
         handled = True
         for head in await db['report_heads'].find({'institute_id': institute}).to_list(length=None):
@@ -248,8 +258,9 @@ async def dispatch_head(ctx, institute, head, event_revision):
     await db['report_heads'].update_one({'_id': head['_id']}, {'$set': {'retired': not valid}})
     if not valid: return
     report_type = head.get('report_type', 'attainment')
-    if report_type != 'attainment':
+    if report_type not in report_jobs.SOURCE_KINDS:
         from app.core.config import settings
-        if not settings.REPORT_VIEWS_ENABLED: return
+        from app.services.report_views import KINDS
+        if not settings.REPORT_VIEWS_ENABLED or report_type not in KINDS: return
     job = await report_jobs.request_build(db, institute, **scope, automatic=True, requested_revision=event_revision, report_type=report_type)
     await report_jobs.dispatch(job, ctx['redis'])

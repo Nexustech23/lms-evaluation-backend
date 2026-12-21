@@ -76,7 +76,7 @@ async def calculate(db,job,revision,commit):
     if updated.matched_count!=1:raise report_jobs.LeaseLost()
     usable=any(c['status']=='recorded' for c in matrix['courses']['items']) and any(c['declared'] for g in matrix['groups'] for c in g['columns'])
     if usable:
-        source=await report_views.dependency(db,institute,core.consolidated.KIND,**scope,revision=revision,requested_at=created)
+        source=await report_views.dependency(db,institute,core.consolidated.KIND,**scope,revision=revision,requested_at=created,tolerate=job.get('tolerate_changes',False))
         report=compose(source,matrix,targets.get('pso_attainment'))
     else:
         # Explicitly unavailable marks, not a fabricated CO calculation or a fake dependency ID.
@@ -85,6 +85,7 @@ async def calculate(db,job,revision,commit):
     updated=await report_jobs.collection(db).update_one(report_jobs.ownership(job),{'$set':{'progress':{'processed':len(report['courses']),'total':len(report['courses'])}}})
     if updated.matched_count!=1:raise report_jobs.LeaseLost()
     await report_store.publish(db,institute,job['scope_key'],generation,report,commit=commit,source_revision=revision,report_type=KIND)
+    if usable:await core.save_yearly_history(db,institute,job['scope_key'],'PSO')
 
 
 async def read(db,institute,programme=None,batch=None,semester=None,report_id=None,rebuild=False):

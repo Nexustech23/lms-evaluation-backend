@@ -36,6 +36,16 @@ def test_final_grade_formula_true_zero_and_missing_not_zero():
     assert 'ROLL' not in str(result)
 
 
+def test_archived_results_neither_inflate_counts_nor_conflict_with_live_results():
+    db=world()
+    for field,value in [('is_deleted',True),('deleted',True),('is_active',False)]:
+        for student in ['ROLL0','ARCHIVED-EXTRA']:
+            db.database.academic_transcripts.insert_one({'institute_id':I,'batch_id':B,'semester_no':1,
+                'student_id':student,field:value,'subjects':[{'subject':'Course 000','grade':'A'}]})
+    row=next(r for r in build(db)['courses']['items'] if r['code']=='S0')
+    assert (row['appeared'],row['passed'],row['failed'],row['conflicts'])==(12,8,4,0)
+
+
 def test_unknown_stale_and_duplicate_results_do_not_become_failures():
     db = world()
     for sid, grade, stale in [('X', '?', False), ('Y', 'A', True), ('Z', '', False)]:
