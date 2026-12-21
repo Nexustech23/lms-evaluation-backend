@@ -378,11 +378,17 @@ async def get_combinedco_using_subjectid(
     if not exams:
         raise HTTPException(status_code=404, detail="No exams found for this subject")
 
+    # One query for every exam's sheets, fetching only the fields used here, instead of one full query per exam.
+    fields = {"exam_id": 1, "student_name": 1, "filename": 1, **{key: 1 for key in _QUESTION_KEYS}}
+    by_exam = {}
+    async for answer in db["answerDetails"].find({"exam_id": {"$in": [e["_id"] for e in exams]}, **active}, fields):
+        by_exam.setdefault(answer["exam_id"], []).append(answer)
+
     final_response = []
     for exam in exams:
         exam_id = exam["_id"]
         weightage = exam.get("weightage", 0)
-        answers = [a async for a in db["answerDetails"].find({"exam_id": exam_id, **active})]
+        answers = by_exam.get(exam_id, [])
         if not answers:
             continue
 

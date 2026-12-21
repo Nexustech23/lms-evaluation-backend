@@ -112,7 +112,17 @@ def test_stale_and_legacy_paper_provenance_are_explicit():
     assert stale['paper_match']=='stale' and stale['questions']==[]
     rubric.pop('paper_version');legacy=report.assessment(exam,[rubric],{'CO1','CO2','CO3'})
     assert legacy['paper_match']=='unverified' and legacy['questions'][0]['allocations']['CO1']==4
-    assert legacy['status']=='needs_review'
+    assert stale['status']=='needs_review'                      # a changed paper must still be reviewed
+    assert legacy['status']=='complete' and legacy['issues']==[] # an unrecorded version is a note, not a fault
+    assert legacy['notes']==['Saved before paper versions were recorded']
+
+def test_questions_without_labels_are_numbered_and_surveys_are_not_counted():
+    db,sid,exam,rubric,*_=fixture()
+    for row in rubric['questionEvaluationDetails']:row.pop('question_label',None)
+    assert [q['label'] for q in report.assessment(exam,[rubric],{'CO1','CO2','CO3'})['questions']][:2]==['Q1','Q2']
+    db.database.newsavedDocs.insert_one({**{k:v for k,v in exam.items() if k!='_id'},'_id':ObjectId(),'folder_name':'Course End Survey','exam_type':'CES'})
+    data=read(db,sid)
+    assert data['summary']['excluded_surveys']==1 and all(a['name']!='Course End Survey' for a in data['assessments'])
 
 def test_missing_and_duplicate_rubrics_do_not_select_an_arbitrary_record():
     _,_,exam,rubric,*_=fixture()
