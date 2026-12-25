@@ -65,6 +65,13 @@ async def unsubscribe(db, token: str) -> bool:
     if who is None:
         return False
     await rd.set_enabled(db, who["institute_id"], str(who["user_id"]), False)
+    institute = await db['instituteDetails'].find_one({'_id': who['institute_id']})
+    if institute and str(institute.get('user_id')) == str(who['user_id']):
+        async for schedule in db['reportEmailSchedules'].find(
+                {'institute_id': str(who['institute_id']), 'enabled': True}):
+            await db['reportEmailSchedules'].update_one(
+                {'_id': schedule['_id'], 'institute_id': str(who['institute_id'])},
+                {'$set': {'enabled': False}, '$inc': {'revision': 1}})
     await rd.audit_unsubscribe(db, who["institute_id"], who["user_id"])
     return True
 

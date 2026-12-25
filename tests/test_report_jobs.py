@@ -193,14 +193,93 @@ def test_report_worker_has_its_own_queue_and_only_deterministic_report_job():
     from app.report_worker import WorkerSettings
     assert WorkerSettings.queue_name == 'arq:reports'
     assert WorkerSettings.functions == [jobs.run_attainment_build]
-    assert [task.coroutine for task in WorkerSettings.cron_jobs] == [jobs.recover_reports]
+    assert [task.coroutine for task in WorkerSettings.cron_jobs] == [jobs.recover_reports, report_store.cleanup_job]
 
 
-def test_transport_failure_keeps_job_durable_for_later_recovery():
+def test_transport_failure_keeps_job_durable_for_later_recovery(monkeypatch):
+    monkeypatch.setattr(jobs.settings,'REPORT_QUEUE_TRANSPORT','redis')
     class Offline:
         async def enqueue_job(self, *args, **kwargs): raise ConnectionError('transport offline')
     async def scenario():
         db = await setup(); job = await jobs.request_build(db, INSTITUTE)
         await ORIGINAL_DISPATCH(job, Offline())
         assert (await jobs.get_build(db, INSTITUTE, job['_id']))['state'] == 'queued'
+    run(scenario())
+
+
+def test_read_side_repair_coalesces_and_rate_limits_same_revision_terminal_retries():
+    async def scenario():
+        db = await setup()
+        first = await jobs.ensure_refresh(db, INSTITUTE, report_type='consolidated-co', revision=7)
+        second = await jobs.ensure_refresh(db, INSTITUTE, report_type='consolidated-co', revision=7)
+        assert first['_id'] == second['_id']
+        await jobs.collection(db).update_one({'_id':first['_id']},{'$set':{
+            'state':'failed','input_revision':7,'finished_at':jobs.now()},'$unset':{'active_key':''}})
+        blocked = await jobs.ensure_refresh(db, INSTITUTE, report_type='consolidated-co', revision=7)
+        assert blocked['_id'] == first['_id'] and blocked['state'] == 'failed'
+        await jobs.collection(db).update_one({'_id':first['_id']},{'$set':{
+            'finished_at':jobs.now()-timedelta(seconds=jobs.AUTOMATIC_RETRY_SECONDS+1)}})
+        retried = await jobs.ensure_refresh(db, INSTITUTE, report_type='consolidated-co', revision=7)
+        assert retried['_id'] != first['_id']
+        await jobs.collection(db).update_one({'_id':retried['_id']},{'$set':{
+            'state':'failed','input_revision':7,'finished_at':jobs.now()},'$unset':{'active_key':''}})
+        changed = await jobs.ensure_refresh(db, INSTITUTE, report_type='consolidated-co', revision=8)
+        assert changed['_id'] != retried['_id'] and changed['requested_revision'] == 8
+    run(scenario())
+
+
+def test_mongo_transport_does_not_contact_redis(monkeypatch):
+    monkeypatch.setattr(jobs.settings,'REPORT_QUEUE_TRANSPORT','mongo')
+    class Forbidden:
+        async def enqueue_job(self,*args,**kwargs):
+            raise AssertionError('Mongo worker must not contact Redis')
+    async def scenario():
+        db = await setup();job = await jobs.request_build(db, INSTITUTE)
+        await ORIGINAL_DISPATCH(job,Forbidden())
+        assert (await jobs.get_build(db,INSTITUTE,job['_id']))['state']=='queued'
+    run(scenario())
+
+
+def test_mongo_worker_bounds_concurrency_and_scopes_due_jobs(monkeypatch):
+    from app.report_mongo_worker import step
+    async def scenario():
+        db = await setup();release = asyncio.Event();calls=[];running={}
+        for owner in (INSTITUTE,OTHER_INSTITUTE):
+            for semester in (1,2,3):
+                await jobs.request_build(db,owner,semester=semester,automatic=True)
+        await jobs.collection(db).update_many({}, {'$set':{'next_attempt_at':jobs.now()-timedelta(seconds=1)}})
+        async def execute(ctx,identity):
+            row=await jobs.collection(db).find_one({'_id':identity})
+            calls.append(row);await release.wait()
+        monkeypatch.setattr(jobs,'run_attainment_build',execute)
+        try:
+            ctx={'db':db,'institute_id':str(INSTITUTE)}
+            await step(ctx,running,2);await asyncio.sleep(0)
+            await step(ctx,running,2)
+            assert len(running)==len(calls)==2
+            assert all(r['institute_id']==str(INSTITUTE) for r in calls)
+        finally:
+            release.set();await asyncio.gather(*running.values())
+    run(scenario())
+
+
+def test_background_repair_recovers_consumed_event_failure_without_page_read():
+    async def scenario():
+        db=await setup();scope={'programme':None,'batch':None,'semester':None}
+        key=runs.scope_key(INSTITUTE,**scope)
+        generation=await report_store.reserve(db,INSTITUTE,key,scope,'consolidated-co')
+        await report_store.publish(db,INSTITUTE,key,generation,{'scope':scope},
+                                   source_revision=0,report_type='consolidated-co')
+        await db['report_source_revisions'].update_one({'_id':str(INSTITUTE)},
+            {'$set':{'revision':1}},upsert=True)
+        previous=await jobs.request_build(db,INSTITUTE,automatic=True,report_type='consolidated-co')
+        await jobs.collection(db).update_one({'_id':previous['_id']},{'$set':{
+            'state':'failed','input_revision':1,'finished_at':jobs.now()-timedelta(minutes=6)},
+            '$unset':{'active_key':''}})
+        ctx={'db':db,'institute_id':str(INSTITUTE)}
+        await jobs.repair_stale_sources(ctx)
+        active=await jobs.active_build(db,INSTITUTE,key,'consolidated-co')
+        assert active and active['_id']!=previous['_id'] and active['requested_revision']==1
+        await jobs.repair_stale_sources(ctx)
+        assert (await jobs.active_build(db,INSTITUTE,key,'consolidated-co'))['_id']==active['_id']
     run(scenario())

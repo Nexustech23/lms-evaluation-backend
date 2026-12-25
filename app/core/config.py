@@ -190,6 +190,13 @@ class Settings(BaseSettings):
     REPORT_COURSE_FACTS_ENABLED: bool = False
     REPORT_VIEWS_ENABLED: bool = False
     REPORT_EXPORTS_ENABLED: bool = False
+    REPORT_EMAIL_DELIVERY_ENABLED: bool = False
+    # Report builds one report worker runs at the same time. For more capacity run more worker
+    # processes (docker compose --profile reports up -d --scale lms-report-worker=N); claims are atomic.
+    REPORT_WORKER_MAX_JOBS: int = Field(default=4, ge=1, le=16)
+    # Report jobs are durable in Mongo in both modes. Mongo mode runs the
+    # dedicated polling worker without requiring a Redis transport.
+    REPORT_QUEUE_TRANSPORT: Literal["redis", "mongo"] = "mongo"
 
     # Task queue (Phase 2 — see app/core/queue.py + app/worker.py). The AI /
     # PDF / transcript jobs can run in a separate `worker` container or

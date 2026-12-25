@@ -181,3 +181,23 @@ def test_a_real_pdf_is_rendered_when_chromium_is_available():
     except RuntimeError as exc:
         pytest.skip(f"Chromium is not available here: {exc}")
     assert data.startswith(b"%PDF") and len(data) > 2000
+
+
+def test_plain_report_html_waits_only_for_load_but_live_content_waits_for_network_idle():
+    from app.services.pdf_render import _wait_mode
+    assert _wait_mode('<html><body><table><tr><td>CO1 72%</td></tr></table><img src="data:image/png;base64,AAA"></body></html>') == 'load'
+    assert _wait_mode('<style>td{color:red}</style><p>No external links</p>') == 'load'
+    for live in ('<script>draw()</script>', '<link rel="stylesheet" href="x.css">', '<img src="https://cdn.example/a.png">',
+                 '<img src=//cdn.example/a.png>', '<div style="background:url(http://x/y.png)">', '<style>@import "a.css"</style>', '<iframe src="about:blank">'):
+        assert _wait_mode(live) == 'networkidle', live
+
+
+def test_warm_renderer_falls_back_to_a_one_off_browser_when_the_shared_one_fails(monkeypatch):
+    from app.services import pdf_render
+    monkeypatch.setattr(pdf_render._renderer, 'render', lambda html, footer: (_ for _ in ()).throw(RuntimeError('browser gone')))
+    monkeypatch.setattr(pdf_render, '_render_once', lambda html, footer: b'%PDF-once')
+    assert pdf_render.render_html_to_pdf('<p>x</p>') == b'%PDF-once'
+    monkeypatch.setattr(pdf_render, '_render_once', lambda html, footer: (_ for _ in ()).throw(ValueError('no chromium')))
+    import pytest
+    with pytest.raises(RuntimeError):
+        pdf_render.render_html_to_pdf('<p>x</p>')

@@ -7,7 +7,7 @@ from bson import ObjectId
 
 async def commit_rubric(db, exam, details, total_marks, suggestion_source_id=None, choice_groups=None,
                         marking_technique=None):
-    from app.services.paper_version import paper_snapshot_filter
+    from app.services.paper_version import paper_snapshot_filter, paper_key_version
     query = {"_id": exam["_id"], "faculty_id": exam["faculty_id"],
         "covered_cos": exam.get("covered_cos"), "paper_locked": {"$ne": True},
         **paper_snapshot_filter(exam["_id"], exam.get("question_paper") or {})}
@@ -25,6 +25,7 @@ async def commit_rubric(db, exam, details, total_marks, suggestion_source_id=Non
             raise HTTPException(409, "Rubric is locked or the exam changed. Refresh before editing.")
         now = datetime.now(timezone.utc)
         changes = {"questionEvaluationDetails": details, "totalMarks": total_marks,
+                   "paper_version": paper_key_version(exam.get('question_paper') or {}),
                    "choiceGroups": choice_groups or [], "updated_at": now,
                    "suggestion_source_id": suggestion_source_id}
         on_insert = {"created_at": now}

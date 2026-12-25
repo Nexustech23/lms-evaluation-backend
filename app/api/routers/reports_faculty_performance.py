@@ -1,0 +1,3 @@
+from app.api.routers.reports_saved_outcomes import router_for
+from app.services import report_faculty_performance
+router=router_for(report_faculty_performance)

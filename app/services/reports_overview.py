@@ -7,6 +7,7 @@
 # target) are constants at the top, so they can become settings later.
 # ============================================================
 
+import asyncio
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Set
 
@@ -118,12 +119,24 @@ def _mean_cgpa(records: List[Dict[str, Any]]) -> Optional[float]:
 
 # ---- the overview ------------------------------------------------------------------------------------------------------
 
+async def _all(cursor) -> List[Dict[str, Any]]:
+    return [doc async for doc in cursor]
+
+
 async def load_scope(db, institute_id: ObjectId, programme: Optional[str] = None, batch: Optional[str] = None,
                      semester: Optional[int] = None, with_exams: bool = True,
-                     transcript_metadata_only: bool = False) -> Dict[str, Any]:
+                     transcript_metadata_only: bool = False, with_subjects: bool = True,
+                     transcript_fields: Optional[Iterable[str]] = None) -> Dict[str, Any]:
     """Everything every Reports page needs for one scope: the institute's programmes and batches, the transcripts,
-    courses, exams and answer sheets inside the scope, and the semester that is in force. College institutes only."""
-    institute = await db["instituteDetails"].find_one({"_id": institute_id})
+    courses, exams and answer sheets inside the scope, and the semester that is in force. College institutes only.
+
+    with_subjects=False skips courses (and so exams and answer sheets); transcript_fields fetches only those transcript
+    fields. Both are for reports that need neither, so less is read over the network. Independent reads run together."""
+    # -- the institute and what the screen can filter by, read together
+    active_query = {"institute_id": institute_id, "is_deleted": {"$ne": True}, "deleted": {"$ne": True}}
+    institute, programmes, batches = await asyncio.gather(
+        db["instituteDetails"].find_one({"_id": institute_id}),
+        _all(db["programmeDetails"].find(active_query)), _all(db["batchDetails"].find(active_query)))
     if not institute:
         raise HTTPException(status_code=400, detail="Institute profile not found")
     if institute_type_of(institute) != "college":
@@ -132,10 +145,6 @@ async def load_scope(db, institute_id: ObjectId, programme: Optional[str] = None
     programme_id, batch_id = _object_id(programme, "programme"), _object_id(batch, "batch")
     if semester is not None and semester < 1:
         raise HTTPException(status_code=400, detail="Invalid semester")
-
-    # -- what the screen can filter by
-    programmes = [p async for p in db["programmeDetails"].find({"institute_id": institute_id})]
-    batches = [b async for b in db["batchDetails"].find({"institute_id": institute_id}) if not b.get("deleted")]
     if batch_id and batch_id not in _ids(batches):
         raise HTTPException(status_code=404, detail="Batch not found")
     batch_by_id = {b["_id"]: b for b in batches}
@@ -147,13 +156,23 @@ async def load_scope(db, institute_id: ObjectId, programme: Optional[str] = None
     scoped_batch_ids: Optional[Set[Any]] = set(_ids(scoped_batches)) if (programme_id or batch_id) else None
 
     # -- transcripts in scope (results that need regenerating are left out)
-    transcript_query = {"institute_id": institute_id}
+    transcript_query = dict(active_query)
     projection = None
+    if scoped_batch_ids is not None and (transcript_metadata_only or transcript_fields is not None):
+        transcript_query['batch_id'] = {'$in': list(scoped_batch_ids)}
     if transcript_metadata_only:
-        if scoped_batch_ids is not None: transcript_query['batch_id'] = {'$in': list(scoped_batch_ids)}
         projection = {'_id': 1, 'student_id': 1, 'batch_id': 1, 'semester_no': 1, 'is_stale': 1}
-    every_record = [r async for r in db[TRANSCRIPT_COLLECTION].find(transcript_query, projection)
-                    if scoped_batch_ids is None or r.get("batch_id") in scoped_batch_ids]
+    elif transcript_fields is not None:
+        projection = {'_id': 1, 'student_id': 1, 'batch_id': 1, 'semester_no': 1, 'is_stale': 1,
+                      **{field: 1 for field in transcript_fields}}
+    subject_query = {'institute_id': institute_id}
+    if transcript_metadata_only:
+        if programme_id: subject_query['programme_id'] = programme_id
+        if batch_id: subject_query['batch_id'] = batch_id
+    found, all_subjects = await asyncio.gather(
+        _all(db[TRANSCRIPT_COLLECTION].find(transcript_query, projection)),
+        _all(db["subjectDetails"].find(subject_query)) if with_subjects else asyncio.sleep(0, []))
+    every_record = [r for r in found if scoped_batch_ids is None or r.get("batch_id") in scoped_batch_ids]
     records = [r for r in every_record if not r.get("is_stale")]
     stale_results = len({(r.get("student_id"), r.get("semester_no")) for r in every_record if r.get("is_stale")})
 
@@ -165,19 +184,15 @@ async def load_scope(db, institute_id: ObjectId, programme: Optional[str] = None
     previous_records = [r for r in records if semester is not None and r.get("semester_no") == semester - 1]
 
     # -- courses, exams, answer sheets
-    subject_query = {'institute_id': institute_id}
-    if transcript_metadata_only:
-        if programme_id: subject_query['programme_id'] = programme_id
-        if batch_id: subject_query['batch_id'] = batch_id
-    subjects = [s async for s in db["subjectDetails"].find(subject_query) if not s.get("is_deleted")
+    subjects = [s for s in all_subjects if not s.get("is_deleted")
                 and (not programme_id or s.get("programme_id") == programme_id)
                 and (not batch_id or s.get("batch_id") == batch_id)]
     subject_ids = _ids(subjects)
-    exams = ([e async for e in db["newsavedDocs"].find({"subject_id": {"$in": subject_ids}})
+    exams = ([e async for e in db["newsavedDocs"].find({"subject_id": {"$in": subject_ids}, "is_deleted": {"$ne": True}, "deleted": {"$ne": True}})
               if not e.get("is_archived") and (semester is None or e.get("semester") == semester)]
              if with_exams and subject_ids else [])
     exam_ids = _ids(exams)
-    answers = [a async for a in db["answerDetails"].find({"exam_id": {"$in": exam_ids}})] if exam_ids else []
+    answers = [a async for a in db["answerDetails"].find({"exam_id": {"$in": exam_ids}, "is_deleted": {"$ne": True}, "deleted": {"$ne": True}})] if exam_ids else []
     pending_answers = sum(1 for a in answers if pending_review(a))
 
     return {

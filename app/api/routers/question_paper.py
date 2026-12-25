@@ -1002,7 +1002,7 @@ async def save_question_paper(
 
     editor_content = payload.editorContent
     processed_html = await asyncio.to_thread(process_and_upload_base64_images, editor_content, str(faculty_id))
-    data = {**payload.model_dump(), "editorContent": processed_html}
+    data = {**payload.model_dump(), "editorContent": processed_html, "_qualityOriginalContent": editor_content}
 
     try:
         doc = build_create_document(data, faculty_object_id, faculty_object_id)
@@ -1153,6 +1153,10 @@ async def update_question_paper(
             process_and_upload_base64_images, data["editorContent"], str(faculty_id)
         )
         update_fields["editor_content"] = processed_html
+        from app.services.paper_quality_metadata import content_hash as quality_content_hash
+        quality=update_fields.get('quality_metadata')
+        if quality and quality['content_hash']==quality_content_hash(data['editorContent']):
+            quality['content_hash']=quality_content_hash(processed_html)
 
         header_data = {
             "institute": update_fields.get("institute_name", existing.get("institute_name", "")),

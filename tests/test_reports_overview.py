@@ -26,6 +26,23 @@ def overview(db, **scope):
     return run(ro.build_overview(db, INSTITUTE, **scope))
 
 
+def test_archived_programmes_transcripts_exams_and_answers_never_reappear_in_all_scope():
+    subject,live_exam,old_exam=ObjectId(),ObjectId(),ObjectId()
+    db=database([record('KEEP'),record('ARCHIVED',semester=8,is_deleted=True),record('ARCHIVED2',semester=9,deleted=True)],
+        programmeDetails=[{'_id':PROGRAMME,'institute_id':INSTITUTE,'programme_name':'Kept'},
+                          {'_id':OTHER_PROGRAMME,'institute_id':INSTITUTE,'programme_name':'Archived','is_deleted':True}],
+        subjectDetails=[{'_id':subject,'institute_id':INSTITUTE,'programme_id':PROGRAMME,'batch_id':BATCH,'semester':1}],
+        newsavedDocs=[{'_id':live_exam,'subject_id':subject,'semester':1},
+                      {'_id':old_exam,'subject_id':subject,'semester':1,'deleted':True}],
+        answerDetails=[{'_id':ObjectId(),'exam_id':live_exam},
+                       {'_id':ObjectId(),'exam_id':live_exam,'is_deleted':True},
+                       {'_id':ObjectId(),'exam_id':old_exam}])
+    ctx=run(ro.load_scope(db,INSTITUTE))
+    assert [p['programme_name'] for p in ctx['programmes']]==['Kept']
+    assert [r['student_id'] for r in ctx['every_record']]==['KEEP']
+    assert ctx['semester']==1 and len(ctx['exams'])==1 and len(ctx['answers'])==1
+
+
 def record(student="S1", semester=1, grades=("A", "B"), cgpa=8.0, batch=BATCH, institute=INSTITUTE, stale=False,
            **extra):
     base = {"_id": ObjectId(), "student_id": student, "institute_id": institute, "batch_id": batch,

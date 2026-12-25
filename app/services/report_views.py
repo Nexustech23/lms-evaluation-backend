@@ -65,12 +65,18 @@ async def read(db, institute, kind, programme=None, batch=None, semester=None, r
             'source_revision': revision, 'stale': stale}
 
 
-async def dependency(db, institute, kind, programme, batch, semester, revision, requested_at):
+async def dependency(db, institute, kind, programme, batch, semester, revision, requested_at, tolerate=False):
+    """The saved report this build depends on, calculated from the same records.
+
+    tolerate=True (records kept changing during the build) accepts the latest saved copy from the
+    last day even if newer records exist; the parent then also records an older revision.
+    """
     key = scope_key(institute, programme, batch, semester)
     selected = await report_store.latest_id(db, institute, key, kind)
     if selected:
         report = await report_store.load(db, institute, selected, key, kind)
-        if report['snapshot'].get('source_revision') == revision and age_seconds(report) <= 86400:
+        current = report['snapshot'].get('source_revision') == revision
+        if (current or tolerate and report['snapshot'].get('source_revision') is not None) and age_seconds(report) <= 86400:
             return report
     previous = await report_jobs.collection(db).find_one(
         {'institute_id': str(institute), 'scope_key': key, 'report_type': kind}, sort=[('created_at', -1)])
